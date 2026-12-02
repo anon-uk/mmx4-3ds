@@ -771,9 +771,11 @@ int CD_cw(u_char com, u_char* param, u_char* result, s32 arg3) {
             return -2;
         }
         CD_pos = *(CdlLOC*)param;
+        last_intr = CdlComplete;
         break;
     case CdlPlay:
         psyz_play();
+        last_intr = CdlComplete;
         break;
     case CdlReadN:
     case CdlReadS:
@@ -791,6 +793,7 @@ int CD_cw(u_char com, u_char* param, u_char* result, s32 arg3) {
             data_read_active = 1;
             CD_status |= CdlStatRead;
         }
+        last_intr = CdlComplete;
         break;
     case CdlSetfilter:
         if (!param) {
@@ -799,18 +802,27 @@ int CD_cw(u_char com, u_char* param, u_char* result, s32 arg3) {
         }
         xa.filter_file = param[0];
         xa.filter_channel = param[1];
+        last_intr = CdlComplete;
         break;
     case CdlStop:
         psyz_stop();
+        last_intr = CdlComplete;
         break;
     case CdlPause:
         psyz_pause();
+        last_intr = CdlComplete;
+        break;
+    case CdlReset:
+        psyz_stop();
+        last_intr = CdlComplete;
         break;
     case CdlMute:
         psyz_mute();
+        last_intr = CdlComplete;
         break;
     case CdlDemute:
         psyz_demute();
+        last_intr = CdlComplete;
         break;
     case CdlSetmode:
         if (!param) {
@@ -845,6 +857,7 @@ int CD_cw(u_char com, u_char* param, u_char* result, s32 arg3) {
             LOG_ONCE("%s does not support CdlModeStream", CD_comstr[com]);
         }
         CD_mode = *param;
+        last_intr = CdlComplete;
         break;
     case CdlGetlocL: {
         if (!result) {
