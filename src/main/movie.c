@@ -446,9 +446,15 @@ s32 func_80018788(s32 pos, u32 channel, s32 arg2, u32* ring, u32 ring_size, u32*
     }
 
     VSync(3);
+#ifdef __3DS__
+    while (CdControl(CdlGetlocP, 0, &D_80139648) == 0) {
+    }
+    pos = CdPosToInt((CdlLOC*)(&D_80139648 + 5));
+#else
     while (CdControl(CdlGetlocP, 0, &D_80139648) == 0) {
     }
     pos = CdPosToInt(&D_8013964D);
+#endif
     if ((u32)pos < (u32)(D_80139650 - 0x14) || (u32)(D_80139650 + 5) < (u32)pos)
         return 1;
 
