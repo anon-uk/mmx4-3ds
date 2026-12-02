@@ -1,0 +1,596 @@
+name: Build PSX and Linux versions
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+  pull_request_target:
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: Build Linux port (${{ matrix.version }})
+    if: github.event_name != 'pull_request_target'
+    strategy:
+      matrix:
+        version: [us, jp]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Install requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential cmake ninja-build \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev
+      - name: Configure
+        run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DMMX4_PC_VERSION=${{ matrix.version }}
+      - name: Build
+        run: cmake --build build-linux --parallel
+      - name: Check replay format validation
+        run: python3 tools/oracle/test_replay_validation.py --binary build-linux/mmx4_pc
+      - name: Install coverage test tools
+        if: matrix.version == 'us'
+        run: sudo apt-get install --yes clang-18 llvm-18
+      - name: Run unit tests
+        if: matrix.version == 'us'
+        run: ASAN_OPTIONS=detect_leaks=0 build-linux/mmx4_tests > unit-tests.log || { grep '^FAIL' unit-tests.log; exit 1; }
+      - name: Test movie coverage reporting
+        if: matrix.version == 'us'
+        run: python3 tools/oracle/test_movie_coverage.py --clang clang-18 --llvm-profdata llvm-profdata-18 --llvm-cov llvm-cov-18
+
+  oracle-scene-suite:
+    name: Capture and compare scene oracles
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment:
+      name: ${{ github.event_name == 'pull_request_target' && 'private-ci' || 'ci' }}
+    steps:
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+      - name: Install requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential cmake ninja-build pkg-config zlib1g-dev \
+            clang-18 llvm-18 \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libgl-dev libgles-dev libgl1-mesa-dri libglx-mesa0 xvfb
+      - name: Test per-movie oracle cache
+        run: python3 tools/oracle/test_oracle_cache.py
+      - name: Resolve Mednafen revision
+        id: mednafen_revision
+        run: |
+          echo "sha=$(git -C tools/mednafen rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image_os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore Mednafen oracle build
+        id: mednafen_cache
+        uses: actions/cache@v6
+        with:
+          path: tools/mednafen-build/src/mednafen
+          key: mednafen-oracle-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.mednafen_revision.outputs.image_os }}-${{ steps.mednafen_revision.outputs.sha }}
+      - name: Get game dependencies
+        uses: actions/checkout@v7
+        with:
+          repository: sozud/mmx4-deps
+          ref: main
+          token: ${{ secrets.MMX4_DEPS_TOKEN }}
+          path: disks/dependencies
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            mmx4.us.tar.gz.part_*
+            SCPH1001.BIN
+      - name: Extract game dependencies
+        working-directory: disks
+        run: cat dependencies/mmx4.us.tar.gz.part_* | tar -zxf -
+      - name: Locate oracle inputs
+        id: oracle_inputs
+        run: |
+          test -f disks/mmx4.us.cue
+          oracle_bios=$(find disks -type f -iname 'SCPH1001.BIN' -print -quit)
+          test -n "$oracle_bios"
+          cp "$oracle_bios" tools/SCPH1001.BIN
+          echo "disc_sha=$(sha256sum disks/mmx4.us.bin | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "bios_sha=$(sha256sum tools/SCPH1001.BIN | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      # - name: Restore Mednafen scene captures
+      #   id: mednafen_scene_cache
+      #   uses: actions/cache@v6
+      #   with:
+      #     path: mednafen-object-changes
+      #     key: mednafen-scenes-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.mednafen_revision.outputs.image_os }}-${{ steps.mednafen_revision.outputs.sha }}-${{ steps.oracle_inputs.outputs.disc_sha }}-${{ steps.oracle_inputs.outputs.bios_sha }}-${{ hashFiles('tools/oracle/run_mednafen_scene_suite.py', 'tools/oracle/scene_suite.py') }}
+      - name: Restore Mednafen sound captures
+        id: mednafen_sound_cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            sound-comparison/**/psx.wav
+            sound-comparison/**/psx.log
+          key: mednafen-sound-v1-frames360-${{ runner.os }}-${{ runner.arch }}-${{ steps.mednafen_revision.outputs.image_os }}-${{ steps.mednafen_revision.outputs.sha }}-${{ steps.oracle_inputs.outputs.disc_sha }}-${{ steps.oracle_inputs.outputs.bios_sha }}-${{ hashFiles('tools/audio_fixture.py') }}
+      - name: Configure Linux port
+        run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DPSYZ_RENDERER=headless -DMMX4_PC_COVERAGE=ON
+      - name: Build Linux port
+        run: cmake --build build-linux --parallel
+      - name: Configure Mednafen oracle
+        if: steps.mednafen_cache.outputs.cache-hit != 'true'
+        working-directory: tools
+        run: |
+          mkdir mednafen-build
+          cd mednafen-build
+          ../mednafen/configure \
+            --enable-libxxx-mode \
+            --disable-nls \
+            --disable-cjk-fonts \
+            --disable-fancy-scalers \
+            --disable-apple2 \
+            --disable-gb \
+            --disable-gba \
+            --disable-lynx \
+            --disable-md \
+            --disable-nes \
+            --disable-ngp \
+            --disable-pce \
+            --disable-pce-fast \
+            --disable-pcfx \
+            --enable-psx \
+            --disable-sasplay \
+            --disable-sms \
+            --disable-snes \
+            --disable-snes-faust \
+            --disable-ss \
+            --disable-ssfplay \
+            --disable-vb \
+            --disable-wswan \
+            --without-libflac
+      - name: Build Mednafen oracle
+        if: steps.mednafen_cache.outputs.cache-hit != 'true'
+        run: make --directory tools/mednafen-build --jobs "$(nproc)"
+      - name: Verify Mednafen oracle build
+        run: test -x tools/mednafen-build/src/mednafen
+      # - name: Capture Mednafen scenes
+      #   if: steps.mednafen_scene_cache.outputs.cache-hit != 'true'
+      #   run: |
+      #     python3 tools/oracle/run_mednafen_scene_suite.py \
+      #       --mednafen tools/mednafen-build/src/mednafen \
+      #       --disc disks/mmx4.us.cue \
+      #       --bios tools/SCPH1001.BIN \
+      #       --output mednafen-object-changes
+      # - name: Capture Linux port scenes
+      #   env:
+      #     GALLIUM_DRIVER: llvmpipe
+      #     LIBGL_ALWAYS_SOFTWARE: "true"
+      #   run: |
+      #     python3 tools/oracle/run_pc_scene_suite.py \
+      #       --binary build-linux/mmx4_pc \
+      #       --output pc-object-changes
+      # - name: Compare scene captures
+      #   run: |
+      #     set -o pipefail
+      #     mkdir -p scene-comparison
+      #     python3 tools/oracle/compare_scene_suite.py \
+      #       --mednafen mednafen-object-changes \
+      #       --pc pc-object-changes \
+      #       --output scene-comparison | tee scene-comparison/summary.txt
+      - name: Compare sound captures
+        run: |
+          reuse_args=()
+          if [[ '${{ steps.mednafen_sound_cache.outputs.cache-hit }}' == 'true' ]]; then
+            reuse_args+=(--reuse-psx-audio)
+          fi
+          python3 tools/audio_fixture.py \
+            --suite frontend \
+            --pc build-linux/mmx4_pc \
+            --mednafen tools/mednafen-build/src/mednafen \
+            --disc disks/mmx4.us.cue \
+            --bios tools/SCPH1001.BIN \
+            --output sound-comparison \
+            --no-build \
+            "${reuse_args[@]}"
+      - name: Seed Mednafen replay logs from the previous cache format
+        if: always() && steps.oracle_inputs.outcome == 'success'
+        uses: actions/cache/restore@v6
+        with:
+          path: replay-psx
+          key: mednafen-replays-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.mednafen_revision.outputs.image_os }}-${{ steps.mednafen_revision.outputs.sha }}-${{ steps.oracle_inputs.outputs.disc_sha }}-${{ steps.oracle_inputs.outputs.bios_sha }}-${{ hashFiles('tools/oracle/replay_ci_manifest.txt') }}
+      - name: Fetch Mednafen replay cache
+        if: always() && steps.oracle_inputs.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MMX4_ORACLE_DISC_SHA256: ${{ steps.oracle_inputs.outputs.disc_sha }}
+        run: python3 tools/oracle/replay_cache.py fetch
+      - name: Run stage replay regressions
+        env:
+          SDL_AUDIODRIVER: dummy
+          MMX4_ORACLE_DISC_SHA256: ${{ steps.oracle_inputs.outputs.disc_sha }}
+        run: |
+          set -e
+          mkdir coverage
+          while read -r replay digest mode; do
+            movie=$(basename "$replay" .mmx4r)
+            mkdir -p "coverage/raw/$movie"
+            extra=()
+            if [ "$mode" = object-state ]; then
+              extra+=(--main19-semantic-extensions)
+            fi
+            LLVM_PROFILE_FILE="$PWD/coverage/raw/$movie/%p.profraw" \
+            python3 tools/oracle/run_replay_regression.py \
+              --replay "$replay" \
+              --output "coverage/replays/$movie" \
+              --expect-sha256 "$digest" \
+              --mednafen tools/mednafen-build/src/mednafen \
+              --cue disks/mmx4.us.cue \
+              --bios tools/SCPH1001.BIN \
+              --build build-linux \
+              --skip-build \
+              --psx-cache replay-psx \
+              "${extra[@]}"
+          done < tools/oracle/replay_ci_manifest.txt
+      - name: Run unit tests
+        run: |
+          mkdir -p coverage/unit
+          ASAN_OPTIONS=detect_leaks=0 LLVM_PROFILE_FILE="$PWD/coverage/unit/unit-%m.profraw" \
+            build-linux/mmx4_tests > coverage/unit-tests.log || { grep '^FAIL' coverage/unit-tests.log; exit 1; }
+      - name: Report movie coverage
+        run: |
+          python3 tools/oracle/report_movie_coverage.py \
+            --binary build-linux/mmx4_pc \
+            --unit-binary build-linux/mmx4_tests \
+            --unit-log coverage/unit-tests.log \
+            --llvm-profdata llvm-profdata-18 \
+            --llvm-cov llvm-cov-18
+          cat coverage/coverage.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage reports
+        uses: actions/upload-artifact@v7
+        with:
+          name: movie-coverage-report
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            coverage/coverage.md
+            coverage/coverage.json
+            coverage/unit-tests.log
+      - name: Upload detailed coverage evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: movie-coverage-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            coverage
+            build-linux/mmx4_pc
+            build-linux/CMakeCache.txt
+      - name: Publish Mednafen replay cache
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.oracle_inputs.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.MMX4_INFO_TOKEN }}
+          MMX4_ORACLE_DISC_SHA256: ${{ steps.oracle_inputs.outputs.disc_sha }}
+        run: python3 tools/oracle/replay_cache.py publish --prune
+      - name: Upload replay evidence
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: replay-regression-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            replay-runs
+            replay-psx
+      - name: Upload oracle artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scene-oracle-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            mednafen-object-changes
+            pc-object-changes
+            scene-comparison
+            sound-comparison
+
+  build-and-test:
+    name: Build and test PSX (${{ matrix.version }})
+    if: github.event_name != 'pull_request'
+    strategy:
+      matrix:
+        include:
+          - version: us
+            executable: SLUS_005.61
+            splat_config: SLUS_005.61.splat.yaml
+          - version: jp
+            executable: SLPS_009.02
+            splat_config: SLPS_009.02.splat.yaml
+          - version: eu
+            executable: SLES_011.76
+            splat_config: SLES_011.76.splat.yaml
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ github.event_name == 'pull_request_target' && 'private-ci' || 'ci' }}
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - name: Install requirements
+        run: sudo apt-get install gcc-mipsel-linux-gnu ninja-build clang-format-15
+      - name: Install python requirements
+        run: pip3 install splat64==0.24.6 spimdisasm==1.26.0 rabbitizer==1.11.0 n64img==0.3.3 pygfxd crunch64 tabulate
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: true
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+      # - name: Build psximager
+      #   run: |
+      #     sudo apt-get install libcdio-dev libvcdinfo-dev libboost-all-dev
+      #     cd tools/psximager
+      #     ./bootstrap
+      #     ./configure
+      #     make
+      - name: Lint
+        run: sh format.sh && git diff --exit-code && python3 tools/headers/check_headers.py
+      - name: Get dependencies
+        uses: actions/checkout@v7
+        with:
+          repository: sozud/mmx4-deps
+          ref: main
+          token: ${{ secrets.MMX4_DEPS_TOKEN }}
+          path: 'disks/dependencies'
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: exe/${{ matrix.executable }}
+      - name: Setting up dependencies
+        run: |
+          mkdir -p disks/${{ matrix.version }}
+          cp disks/dependencies/exe/${{ matrix.executable }} disks/${{ matrix.version }}/
+      - name: Get Compiler
+        run: sh compiler.sh
+      - name: Split game data
+        run: splat split ./config/${{ matrix.splat_config }}
+      - name: Build binaries
+        run: sh build.sh
+      # - name: Build CD Image
+      #   run : |
+      #     sh cd_rip.sh
+      #     sh cd_build.sh
+      - name: Generate progress report
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: sh progress_report.sh
+      - name: Upload progress report
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.version }}_report
+          path: build/${{ matrix.version }}/report.json
+      - name: Generate functions list
+        if: matrix.version == 'us' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          mkdir info-reports
+          python3 ./tools/funcs_todo.py > info-reports/functions.md
+      - name: Generate duplicates report
+        if: matrix.version == 'us' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+            cd tools/dups
+            cargo run --release -- --threshold .40 --output-file ../../info-reports/duplicates.txt
+      - name: Upload info reports
+        if: matrix.version == 'us' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: info-reports
+          path: info-reports
+          if-no-files-found: error
+
+  build-psx-mod:
+    name: Build PSX mod build (us)
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install requirements
+        run: sudo apt-get install --yes gcc-mipsel-linux-gnu ninja-build
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Get submodules
+        run: git submodule update --init tools/maspsx tools/psy-q-decomp
+      - name: Get Compiler
+        run: sh compiler.sh
+      - name: Configure
+        run: python3 tools/psx_mod/configure.py --version us
+      - name: Build
+        run: ninja -f build/us-mod/build.ninja
+
+  build-demo:
+    name: Build PSX (demo)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ github.event_name == 'pull_request_target' && 'private-ci' || 'ci' }}
+    env:
+      VERSION: demo
+    steps:
+      - name: Install requirements
+        run: sudo apt-get install gcc-mipsel-linux-gnu ninja-build
+      - name: Install python requirements
+        run: pip3 install splat64==0.24.6 spimdisasm==1.26.0 rabbitizer==1.11.0 n64img==0.3.3 pygfxd crunch64 tabulate
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: true
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+      - name: Get dependencies
+        uses: actions/checkout@v7
+        with:
+          repository: sozud/mmx4-deps
+          ref: main
+          token: ${{ secrets.MMX4_DEPS_TOKEN }}
+          path: 'disks/dependencies'
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: exe/X4.EXE
+      - name: Setting up dependencies
+        id: deps
+        run: |
+          if [ -f disks/dependencies/exe/X4.EXE ]; then
+            mkdir -p disks/demo
+            cp disks/dependencies/exe/X4.EXE disks/demo/
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::exe/X4.EXE (SLPM-80121 demo disc) is not in mmx4-deps; skipping the demo build"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Get Compiler
+        if: steps.deps.outputs.present == 'true'
+        run: sh compiler.sh
+      - name: Split game data
+        if: steps.deps.outputs.present == 'true'
+        run: sh split.sh
+      - name: Build binaries
+        if: steps.deps.outputs.present == 'true'
+        run: sh build.sh
+      - name: Generate progress report
+        if: steps.deps.outputs.present == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: sh progress_report.sh
+      - name: Upload progress report
+        if: steps.deps.outputs.present == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: demo_report
+          path: build/demo/report.json
+
+  publish-info:
+    name: Publish reports to mmx4-info
+    needs: [build-linux, oracle-scene-suite, build-and-test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: ci
+    steps:
+      - name: Check out report repository
+        uses: actions/checkout@v7
+        with:
+          repository: sozud/mmx4-info
+          ref: main
+          token: ${{ secrets.MMX4_INFO_TOKEN }}
+          path: info
+      - name: Download info reports
+        uses: actions/download-artifact@v8
+        with:
+          name: info-reports
+          path: reports
+      - name: Download coverage reports
+        uses: actions/download-artifact@v8
+        with:
+          name: movie-coverage-report
+          path: reports
+      - name: Commit reports
+        run: |
+          cp ../reports/functions.md ../reports/duplicates.txt ../reports/coverage.md ../reports/coverage.json .
+          git config user.name 'GitHub Action'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add functions.md duplicates.txt coverage.md coverage.json
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Update reports for $GITHUB_SHA"
+          git push origin HEAD:main
+        working-directory: info
+
+  saturn-native:
+    name: Build Saturn with GCC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-sh-elf binutils-sh-elf ninja-build
+      - name: Get the SEGA SDK subset
+        run: git submodule update --init tools/saturn/sdk
+      - name: Build Saturn image
+        run: |
+          python3 tools/saturn/saturn_native_build.py --output build/saturn-native --jobs $(nproc) --no-disc
+
+  gamecube:
+    name: Build GameCube (x4.rel)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: ${{ github.event_name == 'pull_request_target' && 'private-ci' || 'ci' }}
+    steps:
+      - name: Clone main repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+      - name: Install requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ninja-build
+      - name: Get game dependencies
+        uses: actions/checkout@v7
+        with:
+          repository: sozud/mmx4-deps
+          ref: main
+          token: ${{ secrets.MMX4_DEPS_TOKEN }}
+          path: gc/orig/dependencies
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: gc/GXGE08/
+      - name: Set up the disc files
+        run: mv gc/orig/dependencies/gc/GXGE08 gc/orig/GXGE08
+      - name: Build and check x4.rel
+        working-directory: gc
+        run: |
+          python3 configure.py
+          ninja
+      - name: Upload progress report
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gc_report
+          path: gc/build/GXGE08/report.json

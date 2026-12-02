@@ -1,0 +1,12 @@
+colorama
+crunch64
+levenshtein
+n64img==0.3.3
+ninja
+pygfxd
+spimdisasm==1.26.0
+rabbitizer==1.11.0
+splat64==0.24.6
+tabulate
+toml
+watchdog

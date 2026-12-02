@@ -1,0 +1,1489 @@
+#include "all.h"
+
+#include <libspu.h>
+#include <string.h>
+#include "memcard.h"
+#include "pc_replay.h"
+
+extern u8 D_800F1FBC[4];
+
+void func_80012D88(const u32* src, u32* dst, u32 count);
+void func_80012DC0(const u32* src, u32* dst, u32 count);
+
+extern u8 D_800F164C[4];
+extern union MainPaletteData D_800F1660;
+extern const u32* D_800F2FD4[];
+extern u32 D_800F2F08[12];
+extern struct StageObjectMarginData D_800F4334;
+extern struct HudSpriteOrigin D_800F30F4[8];
+extern struct PlayerGaugePosition D_800F3124[2];
+extern u32* D_80137E08;
+
+s32 func_800154E8(s32 arg0, s32 arg1, struct BaseObj* source, u8 pan);
+s32 func_800157AC(u8 type, s32 unused, struct BaseObj* source);
+
+s32 func_8001540C(s32 arg0, s32 arg1, void* arg2)
+{
+    u32 bank = arg0 & 0x7F;
+    u32 group = arg0 & 0xF;
+    u32 index = arg1 & 0xFF;
+    u32* command;
+    u32 count;
+
+    if (bank >= COUNT(D_8013E198) || D_8013E198[bank] == -1)
+        return -1;
+    if (D_80141F50[group] == NULL || D_80141EE8[group] == NULL)
+        return -2;
+    count = (u8)((u32*)D_80141EE8[group] - (u32*)D_80141F50[group]);
+    if (index >= count)
+        return -2;
+    command = &((u32*)D_80141F50[group])[index];
+    D_80137E08 = command;
+    if (*command == 0)
+        return -5;
+    if (D_800F164C[*(u8*)command >> 6] != 0)
+        return func_800157AC(D_800F164C[*(u8*)command >> 6], index, arg2);
+    return func_800154E8(arg0 & 0xFF, *(u8*)command & 0x3F, arg2, arg0 & 0xFF);
+}
+
+s32 func_800154E8(s32 arg0, s32 arg1, struct BaseObj* source, u8 pan)
+{
+    VagAtr tone;
+    u8 packed1 = ((u8*)D_80137E08)[1];
+    u8 packed2 = ((u8*)D_80137E08)[2];
+    u8 packed3 = ((u8*)D_80137E08)[3];
+    u8 fixed_pan = packed1 >> 7;
+    u8 priority = packed2 & 0xF;
+    s16 program = packed2 >> 4;
+    s16 vag = packed1 & 0x7F;
+    s16 voice = packed3 & 0x1F;
+    s8 remaining = (packed3 & 0x60) >> 5;
+
+    if (source != NULL) {
+        if (arg0 & 0x80) {
+            pan = source->unk2;
+        } else {
+            s16 x = source->x_pos.i.hi;
+            s8 background = source->bg_offset;
+
+            if (background >= 0 && background < COUNT(background_objects))
+                x -= background_objects[background].x_pos.i.hi;
+            pan = x / 10;
+            if ((s8)pan < 5)
+                pan = 5;
+            if ((s8)pan >= 0x1C)
+                pan = 0x1B;
+        }
+    }
+
+    while (remaining-- >= 0) {
+        s32 left;
+        s32 right;
+        u8 voice_index = voice & 0xFF;
+
+        SsUtGetVagAtr(arg1 & 0xFF, vag, program, &tone);
+        left = right = tone.vol;
+        if (!fixed_pan && source != NULL) {
+            if ((s8)pan < 0x10)
+                left = (s8)pan * ((u32)left >> 4);
+            else if ((s8)pan >= 0x11)
+                right = (left >> 4) * (0x20 - (s8)pan);
+        }
+        if (SpuGetKeyStatus(1u << voice_index) != 0 && priority < D_80139234[voice_index])
+            return -4;
+        SsUtKeyOnV(voice_index, arg1 & 0xFF, vag, program, tone.min, tone.shift, right, left);
+        D_80139234[voice_index] = priority;
+        if (++program >= 0x10) {
+            vag++;
+            program = 0;
+        }
+        voice++;
+    }
+    return 0;
+}
+
+struct ControllerButtons D_80166D50;
+static u16 decode_pad_buttons(const u8* pad)
+{
+    u16 buttons;
+
+    if (pad[0] == 0xFF || pad[1] != 0x41)
+        return 0;
+    buttons = ~((pad[2] << 8) | pad[3]);
+    if ((buttons & 0xA000) == 0xA000)
+        buttons &= 0x5FFF;
+    if ((buttons & 0x5000) == 0x5000)
+        buttons &= 0xAFFF;
+    return buttons;
+}
+
+void func_80012328(void)
+{
+    u16 buttons;
+
+    mmx4_pc_input_update(pad_port1_packet);
+    buttons = decode_pad_buttons(pad_port1_packet);
+    controller_input.previous = controller_input.held;
+    controller_input.held = buttons;
+    controller_input.pressed = buttons & (buttons ^ controller_input.previous);
+
+    buttons = decode_pad_buttons(D_8012F46C);
+    D_80166D50.previous = D_80166D50.current;
+    D_80166D50.current = buttons;
+    D_80166D50.pressed = buttons & (buttons ^ D_80166D50.previous);
+}
+
+#ifndef MMX4_SATURN
+#endif
+
+#ifndef MMX4_SATURN
+void func_8002217C(arg_u16 message, arg_u8 portrait, s32 delay_only)
+{
+    struct MiscObj* window;
+    u8* window_archive;
+    u32 window_frame_offset;
+    u16* dialogue_palette;
+    u16* messages;
+
+    if (abc_object.unkC != 0) {
+        abc_object.unk10 = message | 0x8000;
+        if (abc_object.unkC != 0x80) {
+            struct MiscObj* parts[] = {
+                D_801397C0,
+                D_801397C4,
+                D_801397CC,
+                D_801397C8,
+                D_801397D4,
+                D_801397D0,
+            };
+            u32 i;
+            for (i = 0; i < COUNT(parts); i++) {
+                if (parts[i] != NULL && parts[i]->id == 0x16) {
+                    parts[i]->active = 0;
+                    parts[i]->on_screen = 0;
+                }
+            }
+            abc_object.unkC = 0x80;
+            abc_object.unkA = 0x27;
+            abc_object.unkD = 4;
+        }
+        return;
+    }
+    abc_object.unkC = 0x80;
+    abc_object.unk10 = 0;
+    abc_object.unkE = 0;
+    D_801397D8 = portrait;
+    if (!(portrait & 0x80)) {
+        D_801397DC = (struct Func80022730Config*)(D_800F2DD0[(u8)engine_obj.cur_character]
+            + portrait * sizeof(struct Func80022730Config));
+        if (engine_obj.cur_character == 0) {
+            u8 palette_index = ((u8*)D_801397DC)[3];
+            u16* portrait_palette = (u16*)((u8*)SP_PALETTE
+                + 0x360 + palette_index * 0x80);
+
+            memcpy(portrait_palette, D_800F2F40, sizeof(D_800F2F40));
+        }
+    }
+    D_801397BC = D_801397C0 = D_801397C4 = D_801397C8 = NULL;
+    D_801397CC = D_801397D0 = D_801397D4 = NULL;
+    if (delay_only) {
+        abc_object.unkA = 0x3C;
+        abc_object.unkD = 6;
+        return;
+    }
+    D_80139828 = engine_obj.enable_boss;
+    D_80139824 = engine_obj.unk1F;
+    engine_obj.enable_boss = 0;
+    engine_obj.unk1F = 0;
+    dialogue_palette = SP_PALETTE + (engine_obj.stage == 0xD ? 0x7C0 / 2 : 0x2A0 / 2);
+    memcpy(D_801397E4, dialogue_palette, sizeof(D_801397E4));
+    memcpy(dialogue_palette, D_800F1660.dialogue_palette, sizeof(D_800F1660.dialogue_palette));
+    messages = (u16*)pc_archive_slots[21];
+    abc_object.unk0 = (u16*)((u8*)messages + messages[message]);
+    abc_object.unk4 = *abc_object.unk0;
+    abc_object.unk6 = -0x78;
+    abc_object.unk8 = 0x1D;
+    abc_object.unkF = 1;
+    abc_object.unkA = 0x27;
+    abc_object.unkD = 0;
+    D_801397E0 = 0;
+    need_palette_load |= 1;
+    window = find_free_misc_obj();
+    D_801397BC = window;
+    if (window != NULL) {
+        window_archive = WINDOW_ARCHIVE_DATA;
+        memcpy(&window_frame_offset, window_archive + 8, sizeof(window_frame_offset));
+        window->active = 1;
+        window->id = 0x16;
+        window->unk2 = 2;
+        window->unk16 = 0x11;
+        window->animation_table = (u32**)D_800F2FD4;
+        window->unk40 = 0x1E00;
+        window->unk42 = engine_obj.stage == 0xD ? 0x78CF : 0x7846;
+        window->bg_offset = -1;
+        window->x_pos.i.hi = 0xA0;
+        window->y_pos.i.hi = (abc_object.unk4 & 0x800)
+            ? (portrait == 0xFF ? 0xB4 : 0xAC)
+            : (portrait == 0x80 ? 0x74 : 0x3C);
+        window->unk3C = window_archive + window_frame_offset;
+        window->unk15 = 0;
+        set_animation(window, 0);
+    }
+    {
+        const u8* tracks = (const u8*)D_800F2F08;
+        u8 track;
+
+        if (engine_obj.cur_character == 0 ? message >= 0x1E : message >= 0x19)
+            track = engine_obj.cur_character == 0 ? tracks[message - 0x1E] : tracks[0x18 + message - 0x19];
+        else
+            track = message == 0xC ? 0x19 : 0xFE;
+        if (track == 0xFF)
+            func_80016F0C();
+        else if (track != 0xFE)
+            func_8001663C(track, 0x7F);
+    }
+}
+#endif
+
+void func_80028FEC(s16 left, s16 right, s16 top, s16 bottom, u8 direction)
+{
+    struct StageObjectRecord* start;
+    struct StageObjectRecord* record;
+
+    if ((u8)engine_obj.stage >= 13 || (u8)engine_obj.substage >= 2)
+        abort();
+    start = D_800F43C8[engine_obj.stage][engine_obj.substage];
+    record = start;
+    while (record->object_type != 0xFF) {
+        u8 flags = record->flags;
+        s16 scan_left = left;
+        s16 scan_right = right;
+        s16 scan_top = top;
+        s16 scan_bottom = bottom;
+        s16 x = record->x;
+        s16 y = record->y;
+
+        if (!(flags & 0x81)) {
+            if (flags & 0x70) {
+                u16 margin = D_800F4334.margins[(flags >> 4) - 1];
+
+                if (direction == 1) {
+                    scan_left += margin;
+                    scan_right += margin;
+                }
+                if (direction == 2) {
+                    scan_left -= margin;
+                    scan_right -= margin;
+                }
+                if (direction == 3) {
+                    scan_top += margin;
+                    scan_bottom += margin;
+                }
+                if (direction == 4) {
+                    scan_top -= margin;
+                    scan_bottom -= margin;
+                }
+            }
+            if (scan_left < x && x < scan_right && scan_top < y && y < scan_bottom) {
+                struct ObjectHeader* object = MakeObject(record->object_type);
+
+                if (object != NULL) {
+                    u8 index;
+
+                    object->active = 0x41;
+                    object->id = record->id;
+                    object->unk2 = record->subtype;
+                    object->x_pos.i.hi = x;
+                    object->y_pos.i.hi = y;
+                    object->backref = record;
+                    if (record->object_type == 0) {
+                        struct MainObj* main = (struct MainObj*)object;
+
+                        index = (u8)func_8002938C(record->id);
+                        main->unk40 = D_801406A8[index] >> 7;
+                        main->unk42 = SOME_COORDINATE_CONVERSION(index);
+                        main->sprite_frames = (u8*)SP_MENU_FRAMES + SP_MENU_FRAMES[index];
+                    }
+                    record->flags |= 1;
+                }
+            }
+        }
+        record++;
+    }
+}
+
+void func_80028E24(void)
+{
+    struct BackgroundObj* bg = &background_objects[0];
+    s16 old_x = bg->unk14.i.hi;
+    s16 x = bg->x_pos.i.hi;
+    s16 old_y = bg->unk18.i.hi;
+    s16 y = bg->y_pos.i.hi;
+
+    if (old_x != x) {
+        if (old_x < x)
+            func_80028FEC(x + 0x150, x + 0x170, y - 0x30, y + 0x120, 1);
+        else
+            func_80028FEC(x - 0x30, x - 0x10, y - 0x30, y + 0x120, 2);
+    }
+    if (old_y != y) {
+        if (old_y < y)
+            func_80028FEC(x - 0x30, x + 0x170, y + 0x100, y + 0x120, 3);
+        else
+            func_80028FEC(x - 0x30, x + 0x170, y - 0x30, y - 0x10, 4);
+    }
+}
+
+P_TAG* background_heads[2][6][8];
+P_TAG* background_tails[2][6][8];
+
+#ifndef MMX4_SATURN
+struct PcSpriteFrame {
+    void* data;
+    u16 texture;
+    u16 clut;
+    u8 index;
+};
+
+#define PC_OBJECT_IN_ARRAY(object, array) \
+    ((uintptr_t)(object) >= (uintptr_t) & (array)[0] && (uintptr_t)(object) < (uintptr_t) & (array)[COUNT(array)])
+
+static s32 get_pc_sprite_frame(struct VisualObj* object,
+    struct PcSpriteFrame* frame)
+{
+    if (object == (struct VisualObj*)&g_Player || object == (struct VisualObj*)&g_Entity) {
+        struct PlayerObj* player = (struct PlayerObj*)object;
+
+        frame->data = player->unk3C;
+        frame->texture = player->unk40;
+        frame->clut = player->unk42;
+        frame->index = player->animation_step.fields.frame_index;
+    } else if (object == (struct VisualObj*)&qux_object) {
+        frame->data = qux_object.unk3C;
+        frame->texture = qux_object.unk40;
+        frame->clut = qux_object.unk42;
+        frame->index = qux_object.animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, baz_objects)) {
+        struct BazObj* baz = (struct BazObj*)object;
+
+        frame->data = baz->unk3C;
+        frame->texture = baz->unk40;
+        frame->clut = baz->unk42;
+        frame->index = baz->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, foo_objects) || PC_OBJECT_IN_ARRAY(object, unk_objects)) {
+        struct UnkObj* unknown = (struct UnkObj*)object;
+
+        frame->data = unknown->unk3C;
+        frame->texture = unknown->unk40;
+        frame->clut = unknown->unk42;
+        frame->index = unknown->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, main_objects)) {
+        struct MainObj* main = (struct MainObj*)object;
+
+        frame->data = (void*)main->sprite_frames;
+        frame->texture = main->unk40;
+        frame->clut = main->unk42;
+        frame->index = main->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, shot_objects)) {
+        struct ShotObj* shot = (struct ShotObj*)object;
+
+        frame->data = shot->unk3C;
+        frame->texture = shot->unk40;
+        frame->clut = shot->unk42;
+        frame->index = shot->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, weapon_objects)) {
+        struct WeaponObj* weapon = (struct WeaponObj*)object;
+
+        frame->data = weapon->unk3C;
+        frame->texture = weapon->unk40;
+        frame->clut = weapon->unk42;
+        frame->index = weapon->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, visual_objects)) {
+        struct VisualObj* visual = object;
+
+        frame->data = visual->unk3C;
+        frame->texture = visual->unk40;
+        frame->clut = visual->unk42;
+        frame->index = visual->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, misc_objects)) {
+        struct MiscObj* misc = (struct MiscObj*)object;
+
+        frame->data = misc->unk3C;
+        frame->texture = misc->unk40;
+        frame->clut = misc->unk42;
+        frame->index = misc->animation_step.fields.frame_index;
+    } else if (PC_OBJECT_IN_ARRAY(object, item_objects)) {
+        struct ItemObj* item = (struct ItemObj*)object;
+
+        frame->data = (void*)item->sprite_frames;
+        frame->texture = item->unk40;
+        frame->clut = item->unk42;
+        frame->index = item->animation_step.fields.frame_index;
+    } else {
+        return 0;
+    }
+
+    return frame->data != NULL;
+}
+
+#undef PC_OBJECT_IN_ARRAY
+
+void func_80024334(struct VisualObj* object)
+{
+    POLY_FT4* primitive;
+    DR_TPAGE* draw_mode;
+    u8* frame_data;
+    u16* frame_header;
+    s32 frame_count;
+    s32 origin_x;
+    s32 origin_y;
+    u8 flipped;
+    u16 texture;
+    u16 clut;
+    P_TAG* first_draw_mode;
+    struct PcSpriteFrame frame;
+
+    if (SP_SPRITE_COUNT >= 1000)
+        return;
+
+    if (!get_pc_sprite_frame(object, &frame))
+        return;
+
+    if (object->bg_offset < 0) {
+        origin_x = object->x_pos.i.hi;
+        origin_y = object->y_pos.i.hi;
+    } else {
+        struct BackgroundObj* background = &background_objects[object->bg_offset];
+
+        origin_x = object->x_pos.i.hi - background->x_pos.i.hi;
+        origin_y = object->y_pos.i.hi - background->y_pos.i.hi;
+    }
+
+    primitive = SP_PRIM_CURSOR;
+    draw_mode = SP_DRAW_MODE_CURSOR;
+    first_draw_mode = (P_TAG*)draw_mode;
+    frame_header = (u16*)((u8*)frame.data + frame.index * 4);
+    frame_count = frame_header[0];
+    frame_data = (u8*)frame.data + frame_header[1] * 4;
+    flipped = object->unk15;
+    texture = frame.texture;
+    clut = frame.clut;
+
+    while (frame_count-- != 0) {
+        u8 flags;
+        u32 texture_index;
+        s32 x0;
+        s32 x1;
+        s32 y0;
+        s32 y1;
+        s32 u0;
+        s32 u1;
+        s32 v0;
+        s32 v1;
+        u16 primitive_clut;
+
+        if (SP_SPRITE_COUNT >= 1000)
+            return;
+        SP_SPRITE_COUNT++;
+
+        flags = frame_data[0];
+        x0 = (s8)frame_data[2];
+        if (flipped == 0) {
+            x1 = x0 + 16;
+        } else {
+            x1 = -x0;
+            x0 = -(x0 + 16);
+        }
+        x0 += origin_x;
+        x1 += origin_x;
+        y0 = origin_y + (s8)frame_data[3];
+        y1 = y0 + 16;
+
+        texture_index = texture + (frame_data[1] | ((flags & 3) << 8));
+        if (object->active & 0x40) {
+            u32 index = texture_index & 0xFFFF;
+
+            texture_index = ((index / 176) << 8) + index % 176 + 0x600;
+        }
+        if (object->active & 0x20) {
+            u32 index = texture_index & 0xFFFF;
+
+            texture_index = ((index / 80) << 8) + index % 80 + 0x5B0;
+        }
+
+        if (clut & 0x8000) {
+            primitive_clut = 0x7840;
+        } else {
+            primitive_clut = clut + ((flags & 0xC) >> 2);
+            if (primitive_clut & 0x30)
+                primitive_clut += 0x30;
+        }
+
+        v0 = texture_index & 0xF0;
+        if (!(flags & 0x80) && ((flags & 0x40) ^ flipped) == 0) {
+            setSprt16(primitive);
+            setShadeTex(primitive, 1);
+            setSemiTrans(primitive, object->active & 0x10);
+            primitive->clut = primitive_clut;
+            primitive->x0 = x0;
+            primitive->y0 = y0;
+            primitive->u0 = texture_index * 16;
+            primitive->v0 = v0;
+        } else {
+            if (!(flags & 0x80)) {
+                setPolyFT4(primitive);
+                setShadeTex(primitive, 1);
+                setSemiTrans(primitive, object->active & 0x10);
+                u0 = texture_index * 16 - 1;
+                u1 = texture_index * 16 | 0xF;
+                if ((u8)u0 == 0xFF) {
+                    u0 = texture_index * 16;
+                    x1--;
+                }
+                v1 = v0 + 16;
+                if ((u8)v1 == 0) {
+                    v1 = v0 + 15;
+                    y1--;
+                }
+            } else {
+                setlen(primitive, 9);
+                setcode(primitive,
+                    object->active & 0x10 ? 0x2F : 0x2D);
+                v1 = (texture_index & 0xF0) - 1;
+                v0 = (texture_index & 0xF0) | 0xF;
+                if ((u8)v1 == 0xFF) {
+                    v1 = texture_index & 0xF0;
+                    y1--;
+                }
+                if (((flags & 0x40) ^ flipped) == 0) {
+                    u0 = texture_index * 16 + 16;
+                    u1 = texture_index * 16;
+                    if ((u8)u0 == 0) {
+                        u0 = texture_index * 16 | 0xF;
+                        x1--;
+                    }
+                } else {
+                    u0 = texture_index * 16 - 1;
+                    u1 = texture_index * 16 | 0xF;
+                    if ((u8)u0 == 0xFF) {
+                        u0 = texture_index * 16;
+                        x1--;
+                    }
+                }
+            }
+
+            primitive->clut = primitive_clut;
+            primitive->tpage = (texture_index >> 8) | 0x20;
+            setXY4(primitive, x0, y0, x1, y0, x0, y1, x1, y1);
+            setUV4(primitive, u1, v0, u0, v0, u1, v1, u0, v1);
+        }
+
+        setlen(draw_mode, 1);
+        draw_mode->code[0] = !(flags & 0x80) && ((flags & 0x40) ^ flipped) == 0
+            ? (texture_index >> 8) | 0xE1000020
+            : 0xE1000020;
+        setaddr(draw_mode, primitive);
+        setaddr(primitive, draw_mode + 1);
+        primitive++;
+        draw_mode++;
+        frame_data += 4;
+    }
+
+    if (primitive != SP_PRIM_CURSOR) {
+        u32 buffer = SP_DRAW_BUFFER;
+        u32 group = (object->unk16 >> 4) & 3;
+        u32 priority = object->unk16 & 7;
+
+        setaddr(D_8013BC40[buffer][group][priority], first_draw_mode);
+        D_8013BC40[buffer][group][priority] = (P_TAG*)(primitive - 1);
+    }
+
+    SP_PRIM_CURSOR = primitive;
+    SP_DRAW_MODE_CURSOR = draw_mode;
+}
+#endif
+
+void func_8002588C(struct PlayerObj* arg0, s32 part, s32 clut)
+{
+    POLY_FT4* primitive;
+    DR_TPAGE* draw_mode;
+    P_TAG* first_draw_mode;
+    P_TAG** tail;
+    u8* table;
+    u8* frame_data;
+    u16* frame_header;
+    s32 frame_count;
+    s32 origin_x;
+    s32 origin_y;
+    u8 flipped;
+    u16 texture;
+
+    if (arg0->bg_offset < 0) {
+        origin_x = arg0->x_pos.i.hi;
+        origin_y = arg0->y_pos.i.hi;
+    } else {
+        struct BackgroundObj* background = &background_objects[arg0->bg_offset];
+
+        origin_x = (u16)(arg0->x_pos.i.hi - background->x_pos.i.hi);
+        origin_y = (u16)(arg0->y_pos.i.hi - background->y_pos.i.hi);
+    }
+    origin_x = (s16)origin_x;
+    origin_y = (s16)origin_y;
+
+    primitive = SP_PRIM_CURSOR;
+    draw_mode = SP_DRAW_MODE_CURSOR;
+    first_draw_mode = (P_TAG*)draw_mode;
+    table = (u8*)SP_ARCHIVE_ENTRY(SP_SPRITE_FRAMES, part + 5);
+    frame_header = (u16*)(table + arg0->animation_step.fields.frame_index * 4);
+    frame_count = frame_header[0];
+    frame_data = table + frame_header[1] * 4;
+    flipped = arg0->unk15;
+    texture = arg0->unk40;
+
+    if (frame_count == 0)
+        return;
+
+    while (frame_count-- != 0) {
+        u8 flags = frame_data[0];
+        s32 x0 = (s8)frame_data[2];
+        s32 x1;
+        s32 y0;
+        s32 y1;
+        u32 texture_index;
+        u16 primitive_clut;
+        s32 v0;
+
+        if (flipped == 0) {
+            x1 = x0 + 16;
+        } else {
+            x1 = -x0;
+            x0 = -(x0 + 16);
+        }
+        x0 += origin_x;
+        x1 += origin_x;
+        y0 = origin_y + (s8)frame_data[3];
+        y1 = y0 + 16;
+        primitive_clut = clut + ((flags & 0xC) >> 2);
+        texture_index = texture + (frame_data[1] | ((flags & 3) << 8));
+        v0 = texture_index & 0xF0;
+
+        if (((flags & 0x40) ^ flipped) == 0) {
+            setlen(primitive, 3);
+            setcode(primitive, arg0->active & 0x10 ? 0x7F : 0x7D);
+            primitive->clut = primitive_clut;
+            primitive->x0 = x0;
+            primitive->y0 = y0;
+            primitive->u0 = texture_index * 16;
+            primitive->v0 = v0;
+            draw_mode->code[0] = ((texture_index & 0xFFFF) >> 8) | 0xE1000020;
+        } else {
+            s32 u0 = texture_index * 16 - 1;
+            s32 u1 = texture_index * 16 | 0xF;
+            s32 v1 = v0 + 16;
+
+            setlen(primitive, 9);
+            setcode(primitive, arg0->active & 0x10 ? 0x2F : 0x2D);
+            primitive->tpage = ((texture_index & 0xFFFF) >> 8) | 0x20;
+            primitive->clut = primitive_clut;
+            if ((u8)u0 == 0xFF) {
+                u0 = texture_index * 16;
+                x1--;
+            }
+            if ((u8)v1 == 0) {
+                v1 = v0 | 0xF;
+                y1--;
+            }
+            setXY4(primitive, x0, y0, x1, y0, x0, y1, x1, y1);
+            setUV4(primitive, u1, v0, u0, v0, u1, v1, u0, v1);
+            draw_mode->code[0] = 0xE1000020;
+        }
+
+        setlen(draw_mode, 1);
+        setaddr(draw_mode, primitive);
+        setaddr(primitive, draw_mode + 1);
+        primitive++;
+        draw_mode++;
+        frame_data += 4;
+    }
+
+    SP_PRIM_CURSOR = primitive;
+    tail = &((P_TAG**)D_8013BC40[SP_DRAW_BUFFER])[(arg0->unk16 >> 4) * 8 + (arg0->unk16 & 0xF)];
+    setaddr(*tail, first_draw_mode);
+    *tail = (P_TAG*)(primitive - 1);
+    SP_DRAW_MODE_CURSOR = draw_mode;
+}
+
+void func_80025188(s32 slot, u8 index)
+{
+    const u8* archive = (const u8*)SP_SPRITE_FRAMES;
+    const u8* table;
+    const u8* pieces;
+    u16 count;
+
+    if ((u32)slot >= COUNT(D_800F30F4) || archive == NULL)
+        return;
+    table = archive + *(const s32*)(archive + 4);
+    count = *(const u16*)(table + (u32)index * 4);
+    pieces = table + *(const u16*)(table + (u32)index * 4 + 2) * 4;
+    while (count-- != 0 && SP_SPRITE_COUNT < 1000) {
+        SPRT_16* sprite = SP_BG_PRIM_CURSOR;
+        DR_TPAGE* mode = SP_OT_CURSOR;
+        u8 flags = pieces[0];
+        u16 texture = pieces[1] | ((flags & 3) << 8);
+        s32 texture_index = texture % 80 + ((texture / 80) << 8);
+        u16 clut = D_800F30F4[slot].clut + ((flags & 0xC) >> 2);
+
+        setSprt16(sprite);
+        sprite->code |= 1;
+        setXY0(sprite, D_800F30F4[slot].x + (s8)pieces[2],
+            D_800F30F4[slot].y + (s8)pieces[3]);
+        setUV0(sprite, (u8)((texture_index + 0x5B0) << 4),
+            (u8)((texture_index + 0x5B0) & 0xF0));
+        sprite->clut = clut;
+        setlen(mode, 1);
+        mode->code[0] = 0xE1000000 | ((texture_index + 0x5B0) >> 8);
+        addPrim(&cur_draw_info->ordering_table.unk3, sprite);
+        addPrim(&cur_draw_info->ordering_table.unk3, mode);
+        SP_BG_PRIM_CURSOR = sprite + 1;
+        SP_OT_CURSOR = mode + 1;
+        SP_SPRITE_COUNT++;
+        pieces += 4;
+    }
+}
+
+void func_800253F0(struct MainObj* player, s32 gauge)
+{
+    s8 value = HP_VALUE(player->hp);
+    s8 target = gauge == 0 ? engine_obj.max_hp : 0x30;
+    s16 x = D_800F3124[gauge].x;
+    u16 bottom = D_800F3124[gauge].bottom;
+
+    func_80025588(x, x + 5, bottom - value, bottom, value < target / 3);
+    if (value == player->unk5D)
+        return;
+    if (player->unk5D < value) {
+        player->unk5D = value;
+        return;
+    }
+    if (HP_DAMAGE_FLAG(player->hp))
+        player->drain_hold_timer = 0x10;
+    func_80025588(x, x + 5, bottom - (s8)player->unk5D, bottom - value, 2);
+    if (player->drain_hold_timer != 0) {
+        player->drain_hold_timer--;
+        return;
+    }
+    if (!(main_bss_state.frame_counter & 3))
+        player->unk5D--;
+}
+
+static void heat_only_link(s32 layer)
+{
+    static TILE black[2];
+    s32 buffer = SP_DRAW_BUFFER;
+    s32 heat_layer = mmx4_pc_heat_layer_plane(layer) >= 0;
+    s32 last, i, j;
+    const char* only_layer = getenv("MMX4_HEAT_ONLY_LAYER");
+    if (only_layer != NULL && atoi(only_layer) != layer)
+        heat_layer = 0;
+
+    for (j = 0; j < 2; j++) {
+        s32 list = layer + j * 3;
+        for (i = 0; i < 8; i++) {
+            P_TAG* head = background_heads[buffer][list][i];
+            if (head != NULL && heat_layer) {
+                DR_TPAGE* page = &D_80171EB0[buffer][list][i];
+                setaddr(page, head);
+                addPrims(&cur_draw_info->ordering_table.start, page, background_tails[buffer][list][i]);
+            }
+            background_heads[buffer][list][i] = NULL;
+            background_tails[buffer][list][i] = NULL;
+        }
+    }
+    for (last = 2; last > 0 && background_objects[last].unk3 == 0; last--)
+        ;
+    if (layer == last) {
+        setTile(&black[buffer]);
+        setRGB0(&black[buffer], 0, 0, 0);
+        setXY0(&black[buffer], 0, 0);
+        setWH(&black[buffer], 320, 240);
+        addPrim(&cur_draw_info->ordering_table.start, &black[buffer]);
+    }
+}
+
+void func_80026894(s32 layer)
+{
+    s32 buffer = SP_DRAW_BUFFER;
+    s32 back_layer = layer + 3;
+    s32 i;
+    static int heat_only = -1;
+
+    if (heat_only < 0)
+        heat_only = getenv("MMX4_HEAT_ONLY") != NULL;
+    if (heat_only) {
+        heat_only_link(layer);
+        return;
+    }
+
+    for (i = 0; i < 8; i++) {
+        P_TAG* head = background_heads[buffer][layer][i];
+
+        if (head != NULL) {
+            DR_TPAGE* page = &D_80171EB0[buffer][layer][i];
+
+            setaddr(page, head);
+            addPrims(&cur_draw_info->ordering_table.start + *(s8*)&background_objects[layer].unk4A,
+                page,
+                background_tails[buffer][layer][i]);
+            background_heads[buffer][layer][i] = NULL;
+            background_tails[buffer][layer][i] = NULL;
+        }
+
+        head = background_heads[buffer][back_layer][i];
+        if (head != NULL) {
+            DR_TPAGE* page = &D_80171EB0[buffer][back_layer][i];
+
+            setaddr(page, head);
+            addPrims(&cur_draw_info->ordering_table.start + *(s8*)&background_objects[layer].unk4B,
+                page,
+                background_tails[buffer][back_layer][i]);
+            background_heads[buffer][back_layer][i] = NULL;
+            background_tails[buffer][back_layer][i] = NULL;
+        }
+    }
+}
+
+#ifndef MMX4_SATURN
+#define HEAT_LINES 240
+#define HEAT_COLUMNS 21
+#define HEAT_STRIPS (HEAT_LINES * HEAT_COLUMNS * 2)
+
+static SPRT heat_strips[2][HEAT_STRIPS];
+static s32 heat_strip_count[2];
+static unsigned long heat_strip_frame[2];
+
+static u16 heat_tile(s32 layer, s32 world_tile_x, s32 world_tile_y)
+{
+    struct BackgroundObj* bg = &background_objects[layer];
+    s32 first_x = bg->x_pos.i.hi / 16;
+    s32 first_y = bg->y_pos.i.hi / 16;
+    s32 block_x, block_y, height;
+    u8 block;
+
+    if (world_tile_x >= first_x && world_tile_x < first_x + HEAT_COLUMNS
+        && world_tile_y >= first_y && world_tile_y < first_y + 16)
+        return D_801441C8[layer][world_tile_y & 31][world_tile_x & 31];
+    if (world_tile_x < 0 || world_tile_y < 0 || layout_width == 0)
+        return 0;
+    block_x = world_tile_x / 16;
+    block_y = world_tile_y / 16;
+    height = layout_size / layout_width;
+    if (bg->unk4E >= bg->unk4D && bg->unk4E != 0) {
+        s32 span = bg->unk4E - bg->unk4D + 1;
+        while (block_x > bg->unk4E)
+            block_x -= span;
+        while (block_x < bg->unk4D)
+            block_x += span;
+    }
+    if (block_x >= layout_width || block_y >= height)
+        return 0;
+    block = SP_BG_TILEMAP[layer * layout_size + block_y * layout_width + block_x];
+    return SP_BG_TILE_PIXELS[block * 256 + (world_tile_y & 15) * 16 + (world_tile_x & 15)];
+}
+
+int heat_draw_layer(s32 layer)
+{
+    struct BackgroundObj* bg = &background_objects[layer];
+    s32 world_x[HEAT_LINES];
+    s32 world_y[HEAT_LINES];
+    s32 buffer = SP_DRAW_BUFFER;
+    s32 plane = mmx4_pc_heat_layer_plane(layer);
+    s32 line;
+
+    if (plane < 0 || !mmx4_pc_heat_line_offsets(plane, bg->x_pos.val, bg->y_pos.val, world_x, world_y, HEAT_LINES))
+        return 0;
+    if (heat_strip_frame[buffer] != mmx4_pc_frame_number()) {
+        heat_strip_frame[buffer] = mmx4_pc_frame_number();
+        heat_strip_count[buffer] = 0;
+    }
+    for (line = 0; line < HEAT_LINES; line++) {
+        s32 tile_y = world_y[line] >> 4;
+        s32 tile_x = world_x[line] >> 4;
+        s32 screen_x = tile_x * 16 - world_x[line];
+        s32 column;
+
+        for (column = 0; column < HEAT_COLUMNS; column++, tile_x++, screen_x += 16) {
+            u16 tile = heat_tile(layer, tile_x, tile_y);
+            SPRT* strip;
+            u32 attributes;
+            s32 ordering_layer;
+            s32 priority;
+            P_TAG* tail;
+
+            if (tile == 0)
+                continue;
+            if (heat_strip_count[buffer] >= HEAT_STRIPS)
+                return 1;
+            strip = &heat_strips[buffer][heat_strip_count[buffer]++];
+            attributes = SP_BG_TILE_ATTRS[tile & 0x3FFF];
+            setSprt(strip);
+            setShadeTex(strip, 1);
+            setSemiTrans(strip, (tile & 0x4000) != 0);
+            strip->clut = 0x7900 | ((attributes & 0xF000) >> 6) | ((attributes & 0xF00) >> 8);
+            setUV0(strip, (attributes >> 12) & 0xF0, ((attributes >> 16) & 0xF0) + (world_y[line] & 15));
+            setXY0(strip, screen_x, line);
+            setWH(strip, 16, 1);
+
+            ordering_layer = layer + ((tile & 0x8000) != 0 ? 3 : 0);
+            priority = attributes >> 24;
+            tail = background_tails[buffer][ordering_layer][priority];
+            if (tail == NULL) {
+                background_heads[buffer][ordering_layer][priority] = (P_TAG*)strip;
+            } else {
+                setaddr(tail, strip);
+            }
+            background_tails[buffer][ordering_layer][priority] = (P_TAG*)strip;
+        }
+    }
+    return 1;
+}
+#endif
+
+void SsUtReverbOn(void)
+{
+    SpuSetReverb(1);
+}
+
+#define MAIN_37_U8(object, offset) (((u8*)&(object)->ext.main_37)[(offset)-0x80])
+#define MAIN_37_S16(object, offset) (*(s16*)&MAIN_37_U8(object, offset))
+
+static void main_37_rumble(struct MainObj* arg0)
+{
+    if (--MAIN_37_U8(arg0, 0x8D) == 0) {
+        func_8001540C(2, 0x59, arg0);
+        MAIN_37_U8(arg0, 0x8D) = 0x1E;
+    }
+}
+
+static void main_37_debris(struct MainObj* arg0)
+{
+    if ((arg0->unk7E & 3) == 0) {
+        spawn_owner_debris(1, &rocket_spiker_exhaust_variants[MAIN_37_U8(arg0, 0x8C)], arg0, 0x7988,
+            arg0->unk15 != 0 ? 0x200000 : -0x200000, 0);
+        if (++MAIN_37_U8(arg0, 0x8C) == 0xA)
+            MAIN_37_U8(arg0, 0x8C) = 0;
+    }
+    if ((++arg0->unk7E & 7) == 0) {
+        func_800B10E4(0x11, (s16)(MAIN_37_S16(arg0, 0x84) + 0x10),
+            (s16)(MAIN_37_S16(arg0, 0x86) + 0x10), (s16)(MAIN_37_S16(arg0, 0x84) + 0x20),
+            (s16)(MAIN_37_S16(arg0, 0x86) + 0x30), 1);
+    }
+}
+
+static s32 shot_33_touches_floor(struct ShotObj* arg0, s32 dx_extra, s32 dy_extra)
+{
+    const struct Unk_unk68* bounds = arg0->unk68;
+
+    return func_8002D724((struct PlayerObj*)arg0,
+               (s16)(arg0->x_pos.i.hi + bounds->unk0 + dx_extra),
+               (s16)(arg0->y_pos.i.hi + bounds->unk1 + dy_extra))
+        != 0;
+}
+
+static void shot_33_release(struct ShotObj* arg0, u8* effect)
+{
+    arg0->unk84.effect->ext.effect_33.timer = 0xB4;
+    spawn_debris(5, effect, arg0);
+    arg0->state = 8;
+}
+
+static void main_48_face_toward(struct MainObj* arg0, s32 initial_face)
+{
+    s8 direction = SP_CUR_MAIN_OBJ->ext.main_48.collision_result;
+    s32 animation = -1;
+
+    switch ((u32)(direction & 0xFE)) {
+    case 0:
+        arg0->unk15 = 0x40;
+        if (!initial_face)
+            animation = 1;
+        break;
+    case 2:
+    case 4:
+    case 6:
+        arg0->unk15 = 0x40;
+        /* fallthrough */
+    case 10:
+    case 12:
+    case 14:
+        if (direction >= 0xA)
+            arg0->unk15 = 0;
+        animation = 4;
+        break;
+    case 8:
+        animation = 2;
+        break;
+    case 16:
+        arg0->unk15 = 0;
+        if (!initial_face)
+            animation = 1;
+        break;
+    case 18:
+    case 20:
+    case 22:
+        arg0->unk15 = 0;
+        /* fallthrough */
+    case 26:
+    case 28:
+    case 30:
+        if (direction >= 0x1A)
+            arg0->unk15 = 0x40;
+        animation = 5;
+        break;
+    case 24:
+        animation = 3;
+        break;
+    }
+    if (animation >= 0)
+        set_animation(arg0, animation);
+    arg0->unk6++;
+}
+
+static s32 main_48_direction_pair(s8 direction, u8 facing)
+{
+    switch (direction & 0xFE) {
+    case 2:
+    case 4:
+    case 6:
+        return 3;
+    case 8:
+        return 4;
+    case 10:
+    case 12:
+    case 14:
+        return 2;
+    case 18:
+    case 20:
+    case 22:
+        return 6;
+    case 24:
+        return 5;
+    case 26:
+    case 28:
+    case 30:
+        return 7;
+    default:
+        return (facing & 0x40) ? 1 : 0;
+    }
+}
+
+static int misc_32_cancelled(s8 mode)
+{
+    return (controller_input.pressed & PAD_SELECTION_ALT) || ((controller_input.pressed & 0x800) && game_info.unk0 == mode);
+}
+
+extern struct HudLayoutData {
+    s16 x;
+    s16 y;
+    u8 tile;
+    u8 character;
+    u8 clut;
+    u8 alternate_clut;
+} D_800F1AD8[38];
+
+extern s16 D_800F1C08[2];
+
+static struct HudLayoutData pause_menu_layout(u8 index)
+{
+    struct HudLayoutData layout;
+    const u8* tail = (const u8*)&g_BootTransitionDataRegion;
+
+    if (index < COUNT(D_800F1AD8))
+        return D_800F1AD8[index];
+    layout.x = D_800F1C08[0];
+    layout.y = D_800F1C08[1];
+    layout.tile = tail[0];
+    layout.character = tail[1];
+    layout.clut = tail[2];
+    layout.alternate_clut = tail[3];
+    return layout;
+}
+
+static u16 pause_menu_clut(u8 value)
+{
+    return (value & 0xF) | (((value >> 4) + 0x1E0) << 6);
+}
+
+void func_800175AC(u8 index)
+{
+    struct HudLayoutData entry = pause_menu_layout(index);
+    struct HudLayoutData* layout = &entry;
+    const u8* archive = SP_TITLE_FRAMES;
+    const u16* frame;
+    const u8* pieces;
+    POLY_FT4* slot = SP_PRIM_CURSOR;
+    DR_TPAGE* page = SP_DRAW_MODE_CURSOR;
+    DR_TPAGE* first_page = page;
+    SPRT_16* sprite = NULL;
+    u32 count;
+    s16 x = layout->x;
+    s16 y = layout->y;
+    u16 clut = 0;
+    u16 texture;
+    u32 buffer;
+
+    if (index == 0x20) {
+        y = 0xD8;
+        x = ((s8)engine_obj.max_hp << 1) + 0x80;
+    }
+    if (index == 0x1F)
+        frame = (const u16*)(archive + (layout->tile + engine_obj.player_lives) * 4);
+    else
+        frame = (const u16*)(archive + layout->tile * 4);
+    if (index == 0x26 && bar_object.options.fields.unk25 != 0)
+        frame = (const u16*)(archive + layout->tile * 4 + 0x28);
+    count = frame[0];
+    pieces = archive + frame[1] * 4;
+    if (bar_object.unk14 == layout->character) {
+        clut = pause_menu_clut((main_bss_state.frame_counter & 0x10) ? layout->alternate_clut : layout->clut);
+    } else if (engine_obj.cur_character == CHARACTER_X) {
+        clut = pause_menu_clut(layout->clut);
+        if (g_Player.weapon + 1 == layout->character || (g_Player.weapon == 0 && layout->character == 0))
+            clut = pause_menu_clut(layout->alternate_clut);
+    } else {
+        clut = pause_menu_clut(index < 0x21 ? layout->alternate_clut : layout->clut);
+    }
+    if (engine_obj.cur_character == CHARACTER_X && layout->character == 1)
+        clut = pause_menu_clut(g_Player.weapon_energy[0] < 0x30 ? layout->clut : layout->alternate_clut);
+    if (count == 0)
+        return;
+    while (count-- != 0) {
+        sprite = (SPRT_16*)slot;
+        setSprt16(sprite);
+        setShadeTex(sprite, 1);
+        sprite->x0 = (s8)pieces[2] + x;
+        sprite->y0 = y + (s8)pieces[3];
+        sprite->clut = clut + ((pieces[0] & 0xC) >> 2);
+        texture = 0x1D60 + (pieces[1] | ((pieces[0] & 3) << 8));
+        sprite->u0 = texture << 4;
+        sprite->v0 = texture & 0xF0;
+        setlen(page, 1);
+        page->code[0] = 0xE1000000 | 0x20 | (texture >> 8);
+        setaddr(page, sprite);
+        setaddr(sprite, page + 1);
+        page++;
+        slot++;
+        pieces += 4;
+    }
+    SP_PRIM_CURSOR = slot;
+    SP_DRAW_MODE_CURSOR = page;
+    buffer = SP_DRAW_BUFFER;
+    setaddr(D_8013BC40[buffer][0][5], first_page);
+    D_8013BC40[buffer][0][5] = (P_TAG*)sprite;
+}
+
+#define M54_81(o) ((o)->ext.main_54.powered_up)
+
+static void main54_spawn_trail(struct MainObj* arg0, u8 layer, u8 frame_offset)
+{
+    struct MiscObj* misc = find_free_misc_obj();
+
+    if (misc == NULL)
+        return;
+    misc->active = 0x41;
+    misc->id = 0x1A;
+    misc->unk2 = 1;
+    misc->unk16 = layer;
+    misc->unk40 = arg0->unk40;
+    misc->unk42 = arg0->unk42 & 0x7FFF;
+    misc->animation_table = (void*)arg0->animation_table;
+    misc->unk3C = (void*)arg0->sprite_frames;
+    misc->bg_offset = arg0->bg_offset;
+    misc->x_pos.val = arg0->x_pos.val;
+    misc->y_pos.val = arg0->y_pos.val;
+    misc->unk15 = arg0->unk15;
+    misc->ext.misc_26.timer = 0x1E;
+    misc->ext.misc_26.owner = arg0;
+    misc->state = 0;
+    misc->animation_step.fields.frame_index = arg0->animation_step.fields.frame_index + frame_offset;
+}
+
+static void main54_trails(struct MainObj* arg0)
+{
+    if (--arg0->ext.main_54.afterimage_timer != 0)
+        return;
+    main54_spawn_trail(arg0, 0x21, 0);
+    if (M54_81(arg0) != 0)
+        main54_spawn_trail(arg0, 0x20, 0x3C);
+    arg0->ext.main_54.afterimage_timer = 0xA;
+}
+
+extern union AnimationStep* cutscene_actor_animations[8];
+
+void func_800D1B44(struct MiscObj* self)
+{
+    u32 row;
+    u32 i;
+
+    if (self->unk2 != 0) {
+        self->animation_table = (void*)cutscene_actor_animations;
+        self->unk3C = SP_ARCHIVE_ENTRY(SP_MENU_FRAMES, 0);
+        self->unk42 = 0x7880;
+        self->unk40 = (u16)(D_801406A8[0] >> 7);
+        for (row = 0; row < 4; row++) {
+            for (i = 0; i < 15; i++)
+                SP_PALETTE[0x201 + row * 0x10 + i] = 0x8000;
+        }
+        need_palette_load |= 1;
+        set_animation(self, self->unk2 - 1);
+        self->state = 1;
+        self->unk16 = 0x10;
+    } else {
+        self->unk3C = SP_ARCHIVE_ENTRY(SP_MENU_FRAMES, 1);
+        self->unk42 = 0x784C;
+        self->x_pos.i.hi = 0x88;
+        self->y_pos.i.hi = 0x78;
+        self->state = 2;
+        self->animation_step.fields.frame_index = 0;
+        self->unk16 = 0x11;
+        self->unk40 = (u16)(D_801406A8[1] >> 7);
+    }
+    self->bg_offset = -1;
+    self->unk15 = 0;
+    is_on_screen(BASE_OBJECT(self));
+}
+
+static void main68_hit_flicker(struct MainObj* self, const void* idle_collision)
+{
+    if (self->ext.main_68.flash_timer != 0) {
+        if (--self->ext.main_68.flash_timer & 1)
+            self->unk42 |= 0x8000;
+        else
+            self->unk42 &= 0x7FFF;
+    } else {
+        self->collision_data = idle_collision;
+    }
+}
+
+static void main68_start_hit_flicker(struct MainObj* self)
+{
+    if (self->ext.main_68.flash_timer == 0) {
+        self->collision_data = D_801060F0;
+        self->ext.main_68.flash_timer = 0x40;
+    }
+}
+
+#include <string.h>
+
+// src/main/323C.c
+
+void func_80012D88(const u32* src, u32* dst, u32 count)
+{
+    u32 a, b, c, d;
+
+    do {
+        a = src[0];
+        b = src[1];
+        c = src[2];
+        d = src[3];
+        dst[0] = a;
+        dst[1] = b;
+        dst[2] = c;
+        dst[3] = d;
+        src += 4;
+        dst += 4;
+    } while (--count);
+}
+
+void func_80012DC0(const u32* src, u32* dst, u32 count)
+{
+    u32 a, b, c, d, e, f, g, h;
+
+    do {
+        a = src[0];
+        b = src[1];
+        c = src[2];
+        d = src[3];
+        e = src[4];
+        f = src[5];
+        g = src[6];
+        h = src[7];
+        dst[0] = a;
+        dst[1] = b;
+        dst[2] = c;
+        dst[3] = d;
+        dst[4] = e;
+        dst[5] = f;
+        dst[6] = g;
+        dst[7] = h;
+        src += 8;
+        dst += 8;
+    } while (--count);
+}
+
+// src/main/CB184.c
+
+extern ret_u8 func_8002938C(s32);
+
+// src/main/memcard.c
+
+static const u8 memcard_save_title[21] = {
+    0x82, 0x6C, 0x82, 0x64, 0x82, 0x66, 0x82, 0x60, 0x82, 0x6C,
+    0x82, 0x60, 0x82, 0x6D, 0x81, 0x40, 0x82, 0x77, 0x82, 0x53, 0
+};
+
+s32 func_8001C8F4(u8* buffer, s32 device_num, s32 size)
+{
+    u8 verification[0x200];
+    s32 result;
+
+    buffer[3] = ((u32)size >> 13) + ((size & 0x1FFF) != 0);
+    memcpy(buffer + 4, memcard_save_title, sizeof(memcard_save_title));
+    result = mmx4_pc_card_write(device_num, buffer, size);
+    if (result != 0)
+        return result;
+    return mmx4_pc_card_read(device_num, verification, sizeof(verification)) == 0 ? 0 : 2;
+}
+
+// src/main/menu.c
+
+static void menu_icon_set_lifetime(struct MiscObj* obj, u8 persistent)
+{
+    obj->ext.misc_42.unk55 = persistent ? 1 : 3;
+    obj->ext.misc_42.unk54 = persistent ? engine_obj.unk1 : main_bss_state.transition.selection;
+}
+
+void func_8001B8B0(s16 x, s16 y, u8 persistent)
+{
+    s32 i, count = 0;
+    struct MiscObj* obj;
+
+    for (i = 0; i < 8; i++) {
+        if (!(memcard_menu.slot->unk4 & D_800F1D90.button_lookup[i * 3]))
+            continue;
+        obj = find_free_misc_obj();
+        if (obj == NULL)
+            continue;
+        obj->active = 0x41;
+        obj->id = 0x2A;
+        obj->unk2 = 3;
+        obj->animation_step.fields.frame_index = D_800F1D90.button_lookup[i * 3 + 1] + ((memcard_menu.slot->character & 1) << 3);
+        if (memcard_menu.slot->character == 0) {
+            u8 frame = D_800F1D90.button_lookup[i * 3 + 1];
+            obj->animation_step.fields.frame_index = frame;
+            obj->unk42 = ((0x1E0 + (frame + 12) / 16) << 6) | ((frame + 12) % 16);
+        } else {
+            u8 frame = D_800F1D90.button_lookup[i * 3 + 2];
+            obj->animation_step.fields.frame_index = frame + 8;
+            switch (frame) {
+            case 0:
+            case 1:
+                obj->unk42 = 0x7844;
+                break;
+            case 2:
+            case 7:
+                obj->unk42 = 0x7845;
+                break;
+            case 3:
+            case 5:
+                obj->unk42 = 0x7846;
+                break;
+            case 4:
+            case 6:
+                obj->unk42 = 0x7847;
+                break;
+            }
+        }
+        menu_icon_set_lifetime(obj, persistent);
+        obj->x_pos.i.hi = (s16)(x + count++ * 16 - 0x28);
+        obj->y_pos.i.hi = (s16)(y - 0x10);
+    }
+
+    count = 0;
+    for (i = 0; i < 8; i++) {
+        if (!(memcard_menu.slot->unk6 & D_800F1D90.low_button_masks[i]))
+            continue;
+        obj = find_free_misc_obj();
+        if (obj == NULL)
+            continue;
+        obj->active = 0x41;
+        obj->id = 0x2A;
+        obj->animation_step.fields.frame_index = 0x13;
+        obj->unk42 = 0x784A;
+        obj->x_pos.i.hi = (s16)(x + count * 16 - 0x28);
+        obj->unk2 = 3;
+        obj->y_pos.i.hi = y;
+        menu_icon_set_lifetime(obj, persistent);
+        count++;
+    }
+
+    count = 0;
+    for (i = 0; i < 4; i++) {
+        u16 mask = i == 3 ? D_800F1D90.sign_bit_mask : D_800F1D90.high_button_masks[i];
+        if (!(memcard_menu.slot->unk6 & mask))
+            continue;
+        obj = find_free_misc_obj();
+        if (obj == NULL)
+            continue;
+        obj->active = 0x41;
+        obj->id = 0x2A;
+        obj->unk2 = 3;
+        if (i < 2) {
+            obj->animation_step.fields.frame_index = 0x11;
+            obj->unk42 = 0x7848;
+        } else if (i == 2) {
+            obj->animation_step.fields.frame_index = 0x10;
+            obj->unk42 = 0x7848;
+        } else {
+            obj->animation_step.fields.frame_index = 0x12;
+            obj->unk42 = 0x7849;
+        }
+        obj->x_pos.i.hi = (s16)(x + count * 32 - 0x20);
+        obj->y_pos.i.hi = (s16)(y + 0x10);
+        menu_icon_set_lifetime(obj, persistent);
+        count++;
+    }
+}
+
+void func_8001BE10(s16 x, s16 y, u8 persistent)
+{
+    s32 i;
+    struct MiscObj* obj;
+    if (memcard_menu.slot->character != 0)
+        return;
+    if (memcard_menu.slot->unk29 == 0) {
+        for (i = 0; i < 4; i++) {
+            if (!(memcard_menu.slot->unk3 & D_800F1FBC[i]))
+                continue;
+            obj = find_free_misc_obj();
+            if (obj == NULL)
+                continue;
+            obj->id = 0x2A;
+            obj->active = 1;
+            obj->unk2 = 2;
+            obj->unk16 = 3;
+            obj->animation_step.fields.frame_index = i + 0x2D;
+            obj->unk42 = D_800F1FBC[i] == 4 && memcard_menu.slot->unk2 == 2 ? 0x780A : 0x7808;
+            obj->x_pos.i.hi = x;
+            obj->y_pos.i.hi = y;
+            menu_icon_set_lifetime(obj, persistent);
+        }
+    } else if (memcard_menu.slot->unk3 & 0xF) {
+        obj = find_free_misc_obj();
+        if (obj == NULL)
+            return;
+        obj->id = 0x2A;
+        obj->unk2 = 2;
+        obj->animation_step.fields.frame_index = 0x34;
+        obj->unk42 = 0x784E;
+        obj->active = 1;
+        obj->unk16 = 3;
+        obj->x_pos.i.hi = x;
+        obj->y_pos.i.hi = y;
+        menu_icon_set_lifetime(obj, persistent);
+    }
+}
+
+void enemy_hit_reaction_shot(struct ShotObj* object)
+{
+    enemy_hit_reaction(MAIN_OBJECT(object));
+}

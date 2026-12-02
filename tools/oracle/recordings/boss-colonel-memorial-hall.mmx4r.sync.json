@@ -1,0 +1,31 @@
+{
+  "format": "MMX4SYNC1",
+  "replay_sha256": "b4c636c69ad51934b9098ae8cfdc036fe2b85f0123ad7461c6973e0e0fc0e717",
+  "clock": "pad-read",
+  "samples": 3500,
+  "scene": {
+    "stage": 9,
+    "substage": 0,
+    "checkpoint": 0,
+    "character": 0
+  },
+  "sync_points": [
+    {
+      "sample": 0,
+      "mode": 6,
+      "kind": "start"
+    },
+    {
+      "sample": 1314,
+      "kind": "xa-start"
+    },
+    {
+      "sample": 1474,
+      "kind": "xa-complete"
+    },
+    {
+      "sample": 1507,
+      "kind": "xa-start"
+    }
+  ]
+}

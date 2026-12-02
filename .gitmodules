@@ -1,0 +1,26 @@
+[submodule "maspsx"]
+	path = tools/maspsx
+	url = https://github.com/mkst/maspsx.git
+[submodule "tools/psximager"]
+	path = tools/psximager
+	url = https://github.com/sozud/psximager.git
+[submodule "tools/asm-differ"]
+	path = tools/asm-differ
+	url = https://github.com/simonlindholm/asm-differ.git
+[submodule "tools/psyz"]
+	path = tools/psyz
+	url = https://github.com/sozud/psyz.git
+	branch = mmx4
+[submodule "tools/harness"]
+	path = tools/harness
+	url = https://github.com/sozud/harness.git
+[submodule "tools/mednafen"]
+	path = tools/mednafen
+	url = https://github.com/sozud/mednafen-git.git
+	branch = mmx4-oracle
+[submodule "tools/saturn/sdk"]
+	path = tools/saturn/sdk
+	url = https://github.com/sozud/mmx4-saturn-sdk.git
+[submodule "tools/psy-q-decomp"]
+	path = tools/psy-q-decomp
+	url = https://github.com/sozud/psy-q-decomp.git
