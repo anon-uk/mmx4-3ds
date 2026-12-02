@@ -252,28 +252,26 @@ int DecDCTvlc(u_long* bs, u_long* buf) {
     br_init(&br, src + 4, 32768);
 
     uint16_t* out = (uint16_t*)(buf + 1);
-    uint16_t* out_limit = out + 65530;
+    // Capcom logo uses 0xB000 bytes (22528 halfwords) per VLC buffer; general FMVs use 0xE000.
+    uint16_t* out_limit = out + 22500;
     int prev_dc[3] = {0, 0, 0}; // Cr, Cb, Y for v3 differential DC
 
     int block_idx = 0;
-    while (br.ptr < br.end && out + 66 < out_limit) {
+    while (br.ptr < br.end && out + 66 < out_limit && block_idx < 2400) {
         br_refill(&br);
         if (br.bits_left < 10) {
             break;
         }
-        // Check for end-of-stream padding (all 1s or all 0s)
-        uint32_t peek16 = br_peek(&br, 16);
-        if (peek16 == 0xFE00 || peek16 == 0xFFFF) {
+        // Check for end-of-stream sentinel (0xFFFF padding)
+        if (br_peek(&br, 16) == 0xFFFF) {
             break;
         }
 
         // Decode DC coefficient
         int16_t dc;
         if (version == 3) {
-            // MPEG-1 differential DC (simplified)
             int comp = (block_idx % 6);
             int dc_slot = comp == 0 ? 0 : (comp == 1 ? 1 : 2);
-            // Read VLC size
             int size = 0;
             uint32_t p = br_peek(&br, 9);
             if (dc_slot == 2) { // Y
@@ -319,14 +317,12 @@ int DecDCTvlc(u_long* bs, u_long* buf) {
         // Decode AC coefficients until EOB (bits '10')
         int k = 1;
         while (k < 64 && out < out_limit) {
-            br_refill(&br);
-            uint32_t p2 = br_peek(&br, 2);
-            if (p2 == 2) { // '10' = EOB
+            uint32_t bits16 = br_peek(&br, 16);
+            if ((bits16 >> 14) == 2) { // '10' = EOB
                 br_skip(&br, 2);
                 break;
             }
-            uint32_t p6 = br_peek(&br, 6);
-            if (p6 == 1) { // '000001' = escape (6-bit run + 10-bit signed level)
+            if ((bits16 >> 10) == 1) { // '000001' = escape (6-bit run + 10-bit signed level)
                 br_skip(&br, 6);
                 uint32_t run = br_read(&br, 6);
                 int16_t lev = sign_extend10((int)br_read(&br, 10));
@@ -337,7 +333,7 @@ int DecDCTvlc(u_long* bs, u_long* buf) {
             bool matched = false;
             for (size_t i = 0; i < sizeof(mdec_vlc_table) / sizeof(mdec_vlc_table[0]); i++) {
                 const MdecVlcEntry* e = &mdec_vlc_table[i];
-                if (br_peek(&br, e->bits) == e->code) {
+                if ((bits16 >> (16 - e->bits)) == e->code) {
                     br_skip(&br, e->bits);
                     uint32_t sign = br_read(&br, 1);
                     int16_t lev = sign ? (int16_t)(-e->level) : (int16_t)(e->level);
@@ -365,16 +361,39 @@ static inline int clamp8(int v) {
     return v < 0 ? 0 : (v > 255 ? 255 : v);
 }
 
-static void idct_8x8(const int16_t* src, int16_t* dst) {
+static void idct_8x8(const int16_t* src, int16_t* dst, int has_ac) {
+    if (!has_ac) {
+        // DC-only fast path: all 64 outputs equal (src[0] * 23170 >> 14) * 23170 >> 14 ~= src[0] >> 3
+        int32_t val = (((int32_t)src[0] * 23170) >> 14);
+        val = (val * 23170 + (1 << 13)) >> 14;
+        if (val < -128) val = -128;
+        if (val > 127) val = 127;
+        int16_t v16 = (int16_t)val;
+        for (int i = 0; i < 64; i++) {
+            dst[i] = v16;
+        }
+        return;
+    }
+
     int32_t tmp[64];
-    // Horizontal pass
+    // Horizontal pass (skip zero rows and zero coefficients)
     for (int y = 0; y < 8; y++) {
+        const int16_t* srow = &src[y * 8];
+        int32_t* trow = &tmp[y * 8];
+        if ((srow[0] | srow[1] | srow[2] | srow[3] | srow[4] | srow[5] | srow[6] | srow[7]) == 0) {
+            trow[0] = trow[1] = trow[2] = trow[3] = 0;
+            trow[4] = trow[5] = trow[6] = trow[7] = 0;
+            continue;
+        }
         for (int x = 0; x < 8; x++) {
             int32_t sum = 0;
             for (int u = 0; u < 8; u++) {
-                sum += (int32_t)src[y * 8 + u] * mdec_scale[u * 8 + x];
+                int16_t c = srow[u];
+                if (c) {
+                    sum += (int32_t)c * mdec_scale[u * 8 + x];
+                }
             }
-            tmp[y * 8 + x] = sum >> 14;
+            trow[x] = sum >> 14;
         }
     }
     // Vertical pass
@@ -382,7 +401,10 @@ static void idct_8x8(const int16_t* src, int16_t* dst) {
         for (int y = 0; y < 8; y++) {
             int32_t sum = 0;
             for (int v = 0; v < 8; v++) {
-                sum += tmp[v * 8 + x] * mdec_scale[v * 8 + y];
+                int32_t t = tmp[v * 8 + x];
+                if (t) {
+                    sum += t * mdec_scale[v * 8 + y];
+                }
             }
             int32_t val = (sum + (1 << 13)) >> 14;
             if (val < -128) val = -128;
@@ -405,6 +427,7 @@ static const uint16_t* decode_block(const uint16_t* p, const uint16_t* end, int1
     blk[0] = (int16_t)(dc * mdec_iqtab[0]);
 
     int k = 0;
+    int has_ac = 0;
     while (p < end) {
         uint16_t n = *p++;
         if (n == 0xFE00) {
@@ -416,10 +439,13 @@ static const uint16_t* decode_block(const uint16_t* p, const uint16_t* end, int1
             int32_t deq = ((int32_t)val * mdec_iqtab[k] * q + 4) >> 3;
             if (deq < -1024) deq = -1024;
             if (deq > 1023) deq = 1023;
-            blk[mdec_zigzag[k]] = (int16_t)deq;
+            if (deq != 0) {
+                blk[mdec_zigzag[k]] = (int16_t)deq;
+                has_ac = 1;
+            }
         }
     }
-    idct_8x8(blk, out);
+    idct_8x8(blk, out, has_ac);
     return p;
 }
 

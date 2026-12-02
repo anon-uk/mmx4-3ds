@@ -120,12 +120,18 @@ uint16_t* ctr_hal_get_bottom_fb(void) {
 }
 
 void ctr_hal_present_frame(void) {
-    gfxFlushBuffers();
+    uint16_t* top = (uint16_t*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+    if (top) {
+        GSPGPU_FlushDataCache(top, 400 * 240 * sizeof(uint16_t));
+    }
     gfxSwapBuffers();
 }
 
 void ctr_hal_present_bottom(void) {
-    gfxFlushBuffers();
+    uint16_t* bot = (uint16_t*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    if (bot) {
+        GSPGPU_FlushDataCache(bot, 320 * 240 * sizeof(uint16_t));
+    }
 }
 
 void ctr_hal_wait_vblank(void) {

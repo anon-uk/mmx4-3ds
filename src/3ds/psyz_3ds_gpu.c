@@ -314,11 +314,10 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     bool neutral_shade = raw_texture || (r == 0x80 && g == 0x80 && b == 0x80);
     int du = u1 - u0;
     int dv = v1 - v0;
-    int du_dx_fp = (du << 16) / w;
-    int dv_dy_fp = (dv << 16) / h;
 
     bool unscaled_x = (du == w);
     bool unscaled_y = (dv == h);
+    bool hflip_x = (du == -w);
 
     int tx = (tpage & 0xf) * 64;
     int ty_base = ((tpage >> 4) & 1) * 256;
@@ -327,7 +326,7 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     const u16* clut_row = &vram[((clut >> 6) & 511) * VRAM_W];
     bool no_twin = !HasTexWindow();
 
-    // Super-fast path: 1:1 unflipped opaque neutral-shaded 4bpp / 8bpp / 15bpp
+    // Super-fast path: 1:1 unflipped opaque neutral-shaded 4bpp / 8bpp / 15bpp (ZERO divisions!)
     if (unscaled_x && unscaled_y && neutral_shade && !semi && !preserve_masked && no_twin) {
         int start_u = u0 + (rx0 - dx0);
         int start_v = v0 + (ry0 - dy0);
@@ -335,20 +334,46 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         if (depth == 0) {
             u16 pal[16];
             for (int i = 0; i < 16; i++) {
-                pal[i] = clut_row[(clut_x + i) & 1023];
+                u16 c = clut_row[(clut_x + i) & 1023];
+                pal[i] = c ? (c | mask_or) : 0;
             }
+            bool zero_trans = (pal[0] == 0);
             int tv = start_v;
             for (int y = ry0; y <= ry1; y++, tv++) {
                 const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
                 u16* out_row = &rt.buf[y * rt.stride];
                 int tu = start_u;
-                for (int x = rx0; x <= rx1; x++, tu++) {
+                int x = rx0;
+                // Align to 4-pixel (16-bit VRAM word) boundary
+                while (x <= rx1 && (tu & 3) != 0) {
                     int u8b = tu & 0xff;
                     u16 packed = tex_row[(tx + (u8b >> 2)) & 1023];
                     u16 texel = pal[(packed >> ((u8b & 3) * 4)) & 15];
-                    if (texel != 0) {
-                        out_row[x] = texel | mask_or;
+                    if (texel) out_row[x] = texel;
+                    x++;
+                    tu++;
+                }
+                // Process 4 pixels per 16-bit VRAM load
+                for (; x + 3 <= rx1; x += 4, tu += 4) {
+                    u16 packed = tex_row[(tx + ((tu & 0xff) >> 2)) & 1023];
+                    if (packed == 0 && zero_trans) {
+                        continue;
                     }
+                    u16 t0 = pal[packed & 15];
+                    u16 t1 = pal[(packed >> 4) & 15];
+                    u16 t2 = pal[(packed >> 8) & 15];
+                    u16 t3 = pal[packed >> 12];
+                    if (t0) out_row[x]     = t0;
+                    if (t1) out_row[x + 1] = t1;
+                    if (t2) out_row[x + 2] = t2;
+                    if (t3) out_row[x + 3] = t3;
+                }
+                // Remaining tail pixels
+                for (; x <= rx1; x++, tu++) {
+                    int u8b = tu & 0xff;
+                    u16 packed = tex_row[(tx + (u8b >> 2)) & 1023];
+                    u16 texel = pal[(packed >> ((u8b & 3) * 4)) & 15];
+                    if (texel) out_row[x] = texel;
                 }
             }
             return;
@@ -359,14 +384,25 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
                 const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
                 u16* out_row = &rt.buf[y * rt.stride];
                 int tu = start_u;
-                for (int x = rx0; x <= rx1; x++, tu++) {
-                    int u8b = tu & 0xff;
-                    u16 packed = tex_row[(tx + (u8b >> 1)) & 1023];
-                    int idx = (packed >> ((u8b & 1) * 8)) & 255;
-                    u16 texel = clut_row[(clut_x + idx) & 1023];
-                    if (texel != 0) {
-                        out_row[x] = texel | mask_or;
-                    }
+                int x = rx0;
+                if (x <= rx1 && (tu & 1) != 0) {
+                    u16 packed = tex_row[(tx + ((tu & 0xff) >> 1)) & 1023];
+                    u16 texel = clut_row[(clut_x + (packed >> 8)) & 1023];
+                    if (texel) out_row[x] = texel | mask_or;
+                    x++;
+                    tu++;
+                }
+                for (; x + 1 <= rx1; x += 2, tu += 2) {
+                    u16 packed = tex_row[(tx + ((tu & 0xff) >> 1)) & 1023];
+                    u16 t0 = clut_row[(clut_x + (packed & 255)) & 1023];
+                    u16 t1 = clut_row[(clut_x + (packed >> 8)) & 1023];
+                    if (t0) out_row[x]     = t0 | mask_or;
+                    if (t1) out_row[x + 1] = t1 | mask_or;
+                }
+                if (x <= rx1) {
+                    u16 packed = tex_row[(tx + ((tu & 0xff) >> 1)) & 1023];
+                    u16 texel = clut_row[(clut_x + (packed & 255)) & 1023];
+                    if (texel) out_row[x] = texel | mask_or;
                 }
             }
             return;
@@ -386,7 +422,34 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         return;
     }
 
+    // Fast path for horizontally flipped 1:1 4bpp sprites (facing left — ZERO divisions!)
+    if (hflip_x && unscaled_y && depth == 0 && neutral_shade && !semi && !preserve_masked && no_twin) {
+        u16 pal[16];
+        for (int i = 0; i < 16; i++) {
+            u16 c = clut_row[(clut_x + i) & 1023];
+            pal[i] = c ? (c | mask_or) : 0;
+        }
+        int start_u = u0 - (rx0 - dx0);
+        int tv = v0 + (ry0 - dy0);
+        for (int y = ry0; y <= ry1; y++, tv++) {
+            const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
+            u16* out_row = &rt.buf[y * rt.stride];
+            int tu = start_u;
+            for (int x = rx0; x <= rx1; x++, tu--) {
+                int u8b = tu & 0xff;
+                u16 packed = tex_row[(tx + (u8b >> 2)) & 1023];
+                u16 texel = pal[(packed >> ((u8b & 3) * 4)) & 15];
+                if (texel) {
+                    out_row[x] = texel;
+                }
+            }
+        }
+        return;
+    }
+
     // General axis-aligned quad path (handles flipping, scaling, shading, semi-transparency, tex window).
+    int du_dx_fp = (du << 16) / w;
+    int dv_dy_fp = (dv << 16) / h;
     int v_fp = (v0 << 16) + (ry0 - dy0) * dv_dy_fp;
     int u_start_fp = (u0 << 16) + (rx0 - dx0) * du_dx_fp;
 
@@ -807,18 +870,17 @@ static void PresentTopScreen(void) {
             memset(fb + (x_off + sw) * TOP_SCREEN_H, 0,
                    (size_t)(TOP_SCREEN_W - (x_off + sw)) * TOP_SCREEN_H * sizeof(uint16_t));
         }
-        for (int y = 0; y < sh; y++) {
-            int vy = sy + y;
-            if ((unsigned)vy >= VRAM_H) continue;
-            const uint8_t* src = (const uint8_t*)&vram[vy * VRAM_W + sx];
-            uint16_t* dst = fb + x_off * TOP_SCREEN_H + (TOP_SCREEN_H - 1 - (y_off + y));
-            for (int x = 0; x < sw; x++) {
-                uint8_t r = src[0];
-                uint8_t g = src[1];
-                uint8_t b = src[2];
-                src += 3;
-                *dst = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-                dst += TOP_SCREEN_H;
+        // 16-column strip-tiled column-major write into rotated 3DS framebuffer
+        const uint8_t* vram_bytes = (const uint8_t*)&vram[sy * VRAM_W + sx];
+        for (int x0 = 0; x0 < sw; x0 += 16) {
+            int x_end = (x0 + 16 < sw) ? (x0 + 16) : sw;
+            for (int x = x0; x < x_end; x++) {
+                uint16_t* dst = fb + (x_off + x) * TOP_SCREEN_H + (TOP_SCREEN_H - y_off - sh);
+                const uint8_t* s = vram_bytes + (size_t)(sh - 1) * (VRAM_W * 2) + x * 3;
+                for (int y = 0; y < sh; y++) {
+                    *dst++ = (uint16_t)(((s[0] & 0xF8) << 8) | ((s[1] & 0xFC) << 3) | (s[2] >> 3));
+                    s -= (VRAM_W * 2);
+                }
             }
         }
         ctr_hal_present_frame();
@@ -836,16 +898,16 @@ static void PresentTopScreen(void) {
         u16* src_fb = fb400[disp_buf];
         RenderQueued3dsGlyphsToBuf(src_fb, TOP_SCREEN_W, TOP_SCREEN_W, TOP_SCREEN_H, WIDE_MARGIN_X, 0);
 
-        for (int y = 0; y < TOP_SCREEN_H; y++) {
-            const u16* src = &src_fb[y * TOP_SCREEN_W];
-            uint16_t* dst = fb + (TOP_SCREEN_H - 1 - y);
-            for (int x = 0; x < TOP_SCREEN_W; x += 4) {
-                dst[0 * TOP_SCREEN_H] = PsxToRgb565(src[0]);
-                dst[1 * TOP_SCREEN_H] = PsxToRgb565(src[1]);
-                dst[2 * TOP_SCREEN_H] = PsxToRgb565(src[2]);
-                dst[3 * TOP_SCREEN_H] = PsxToRgb565(src[3]);
-                src += 4;
-                dst += 4 * TOP_SCREEN_H;
+        // Cache-friendly 16-column strip-tiled transpose with sequential 32-bit writes to top fb.
+        for (int x0 = 0; x0 < TOP_SCREEN_W; x0 += 16) {
+            for (int x = x0; x < x0 + 16; x++) {
+                uint32_t* dst32 = (uint32_t*)(fb + x * TOP_SCREEN_H);
+                const u16* s = src_fb + (TOP_SCREEN_H - 1) * TOP_SCREEN_W + x;
+                for (int i = 0; i < TOP_SCREEN_H / 2; i++) {
+                    u16 p0 = *s; s -= TOP_SCREEN_W;
+                    u16 p1 = *s; s -= TOP_SCREEN_W;
+                    *dst32++ = (uint32_t)PsxToRgb565(p0) | ((uint32_t)PsxToRgb565(p1) << 16);
+                }
             }
         }
         ctr_hal_present_frame();
@@ -861,21 +923,22 @@ static void PresentTopScreen(void) {
 
     if (mode == MMX4_3DS_DISPLAY_STRETCH_FULL && sw == 320 && sh == 240 &&
         sx >= 0 && sy >= 0 && sx + 320 <= VRAM_W && sy + 240 <= VRAM_H) {
-        for (int y = 0; y < 240; y++) {
-            const u16* src = &vram[(sy + y) * VRAM_W + sx];
-            uint16_t* dst = fb + (239 - y);
-            for (int bx = 0; bx < 80; bx++) {
-                uint16_t c0 = PsxToRgb565(src[0]);
-                uint16_t c1 = PsxToRgb565(src[1]);
-                uint16_t c2 = PsxToRgb565(src[2]);
-                uint16_t c3 = PsxToRgb565(src[3]);
-                src += 4;
-                dst[0 * 240] = c0;
-                dst[1 * 240] = c1;
-                dst[2 * 240] = c1;
-                dst[3 * 240] = c2;
-                dst[4 * 240] = c3;
-                dst += 5 * 240;
+        int dx = 0;
+        for (int x0 = 0; x0 < 320; x0 += 16) {
+            for (int x = x0; x < x0 + 16; x++) {
+                uint16_t* col_dst = fb + dx * TOP_SCREEN_H;
+                uint32_t* dst32 = (uint32_t*)col_dst;
+                const u16* s = &vram[(sy + 239) * VRAM_W + sx + x];
+                for (int i = 0; i < 120; i++) {
+                    u16 p0 = *s; s -= VRAM_W;
+                    u16 p1 = *s; s -= VRAM_W;
+                    *dst32++ = (uint32_t)PsxToRgb565(p0) | ((uint32_t)PsxToRgb565(p1) << 16);
+                }
+                dx++;
+                if ((x & 3) == 1) {
+                    memcpy(fb + dx * TOP_SCREEN_H, col_dst, TOP_SCREEN_H * sizeof(uint16_t));
+                    dx++;
+                }
             }
         }
     } else if (mode == MMX4_3DS_DISPLAY_PIXEL_PERFECT && sw <= TOP_SCREEN_W && sh <= TOP_SCREEN_H &&
@@ -887,12 +950,27 @@ static void PresentTopScreen(void) {
             memset(fb + (x_off + sw) * TOP_SCREEN_H, 0,
                    (size_t)(TOP_SCREEN_W - (x_off + sw)) * TOP_SCREEN_H * sizeof(uint16_t));
         }
-        for (int y = 0; y < sh; y++) {
-            const u16* src = &vram[(sy + y) * VRAM_W + sx];
-            uint16_t* dst = fb + x_off * TOP_SCREEN_H + (TOP_SCREEN_H - 1 - (y_off + y));
+        if (sh == TOP_SCREEN_H && y_off == 0) {
+            for (int x0 = 0; x0 < sw; x0 += 16) {
+                int x_end = (x0 + 16 < sw) ? (x0 + 16) : sw;
+                for (int x = x0; x < x_end; x++) {
+                    uint32_t* dst32 = (uint32_t*)(fb + (x_off + x) * TOP_SCREEN_H);
+                    const u16* s = &vram[(sy + 239) * VRAM_W + sx + x];
+                    for (int i = 0; i < 120; i++) {
+                        u16 p0 = *s; s -= VRAM_W;
+                        u16 p1 = *s; s -= VRAM_W;
+                        *dst32++ = (uint32_t)PsxToRgb565(p0) | ((uint32_t)PsxToRgb565(p1) << 16);
+                    }
+                }
+            }
+        } else {
             for (int x = 0; x < sw; x++) {
-                *dst = PsxToRgb565(src[x]);
-                dst += TOP_SCREEN_H;
+                uint16_t* dst = fb + (x_off + x) * TOP_SCREEN_H + (TOP_SCREEN_H - y_off - sh);
+                const u16* s = &vram[(sy + sh - 1) * VRAM_W + sx + x];
+                for (int y = 0; y < sh; y++) {
+                    *dst++ = PsxToRgb565(*s);
+                    s -= VRAM_W;
+                }
             }
         }
     } else {
@@ -1211,8 +1289,8 @@ void Draw_LoadImage(RECT* rect, u_long* data) {
         }
     }
 
-    // Mirror direct framebuffer uploads (logos, title screens, cutscenes) centered into fb400.
-    if (rect->x >= 0 && rect->x < 320 && rect->w > 0 && rect->h > 0) {
+    // Mirror direct framebuffer uploads (logos, title screens) centered into fb400.
+    if (!is_rgb24 && rect->x >= 0 && rect->x < 320 && rect->w > 0 && rect->h > 0) {
         for (int b_idx = 0; b_idx < 2; b_idx++) {
             int by_start = b_idx * 240;
             for (int y = 0; y < rect->h; y++) {

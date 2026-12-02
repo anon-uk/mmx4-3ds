@@ -477,13 +477,14 @@ void mmx4_3ds_hud_tick(void) {
     mmx4_3ds_bridge_snapshot(&snap);
     int fps_x10 = (int)(mmx4_3ds_current_fps * 10.0f);
 
-    if (g_force_redraw ||
-        g_tab != g_last_tab ||
-        mmx4_3ds_display_mode != g_last_mode ||
-        mmx4_3ds_audio_muted != g_last_muted ||
-        mmx4_3ds_show_fps != g_last_show_fps ||
-        (mmx4_3ds_show_fps && fps_x10 != g_last_fps_x10) ||
-        memcmp(&snap, &g_last_snap, sizeof(snap)) != 0) {
+    bool full_changed = g_force_redraw ||
+                        g_tab != g_last_tab ||
+                        mmx4_3ds_display_mode != g_last_mode ||
+                        mmx4_3ds_audio_muted != g_last_muted ||
+                        mmx4_3ds_show_fps != g_last_show_fps ||
+                        memcmp(&snap, &g_last_snap, sizeof(snap)) != 0;
+
+    if (full_changed) {
         g_last_snap = snap;
         g_last_fps_x10 = fps_x10;
         g_last_mode = mmx4_3ds_display_mode;
@@ -491,6 +492,16 @@ void mmx4_3ds_hud_tick(void) {
         g_last_show_fps = mmx4_3ds_show_fps;
         g_last_tab = g_tab;
         g_force_redraw = false;
-        redraw_hud(&snap, false);
+        redraw_hud(&snap, true);
+    } else if (mmx4_3ds_show_fps && fps_x10 != g_last_fps_x10) {
+        g_last_fps_x10 = fps_x10;
+        uint16_t* fb = ctr_hal_get_bottom_fb();
+        if (fb) {
+            bot_fill_rect(fb, 224, 9, 92, 12, COL_BG);
+            char fps_buf[16];
+            snprintf(fps_buf, sizeof(fps_buf), "FPS:%4.1f", (double)mmx4_3ds_current_fps);
+            bot_draw_text(fb, 226, 12, fps_buf, COL_CYAN);
+            ctr_hal_present_bottom();
+        }
     }
 }

@@ -595,11 +595,16 @@ static void psyz_xa_read(void) {
     Psyz_AudioUnlock();
 }
 
+static int g_str_active = 0;
+static int g_str_sector = -1;
+static int g_str_pace_cnt = 0;
+
 static void psyz_stop() {
     need_cdda_rewind = 1;
     Psyz_AudioLock();
     is_playing = 0;
     xa.active = 0;
+    g_str_active = 0;
     data_read_active = 0;
     data_sector_valid = 0;
     close_track_file();
@@ -612,6 +617,7 @@ static void psyz_pause() {
     Psyz_AudioLock();
     is_playing = 0;
     xa.active = 0;
+    g_str_active = 0;
     data_read_active = 0;
     data_sector_valid = 0;
     Psyz_AudioUnlock();
@@ -865,7 +871,17 @@ int CD_cw(u_char com, u_char* param, u_char* result, s32 arg3) {
         break;
     }
     case CdlGetlocP: {
-        int cur = xa.active ? xa.cur_abs_sector : CdPosToInt(&CD_pos);
+        int cur;
+        if (g_str_active && g_str_sector >= 0) {
+            cur = g_str_sector;
+        } else if (xa.active) {
+            cur = xa.cur_abs_sector;
+        } else {
+            cur = CdPosToInt(&CD_pos);
+        }
+        if (cur < 0) {
+            cur = 0;
+        }
         CdlLOC loc;
         CdIntToPos(cur, &loc);
         if (result) {
@@ -879,6 +895,18 @@ int CD_cw(u_char com, u_char* param, u_char* result, s32 arg3) {
             result[7] = loc.sector;
             cache_last_result(result, 8, CdlComplete);
         }
+        break;
+    }
+    case CdlSeekL:
+    case CdlSeekP: {
+        if (param) {
+            CD_pos = *(CdlLOC*)param;
+        }
+        u_char st[CD_STATUS_RESULT_LEN] = {(u_char)CD_status, 0, 0, 0};
+        if (result) {
+            result[0] = (u_char)CD_status;
+        }
+        cache_last_result(st, CD_STATUS_RESULT_LEN, CdlComplete);
         break;
     }
     case CdlGetTN:
@@ -976,8 +1004,6 @@ extern s32 StCdIntrFlag;
 
 static u_long* g_str_ring = NULL;
 static u_long g_str_ring_size = 0;
-static int g_str_active = 0;
-static int g_str_sector = -1;
 static u_long g_str_end_frame = 0x0FFFFFFF;
 static void (*g_str_func1)(void) = NULL;
 static void (*g_str_func2)(void) = NULL;
@@ -994,11 +1020,14 @@ void StCdInterrupt(void) {
 
 int CdRead2(long mode) {
     int start = CdPosToInt(&CD_pos);
+    CD_mode = (u_char)(mode & 0xFF);
     g_str_sector = start;
     g_str_active = 1;
+    g_str_pace_cnt = 0;
 
     // Also start XA audio streaming on the same start sector if CdlModeRT is set.
     if ((mode & CdlModeRT) != 0) {
+        Psyz_AudioInit();
         Psyz_AudioLock();
         stream_sector = start;
         xa.cur_abs_sector = start - 1;
@@ -1044,6 +1073,21 @@ u_long StGetNext(u_long** addr, u_long** header) {
         return 1;
     }
 
+    // Pace video frames to match XA audio (150 sectors/sec = 15 fps) when audio is active,
+    // or fixed 15 fps (every 4th VSync) for silent FMVs.
+    if (g_str_pace_cnt > 0) {
+        if (xa.active) {
+            if (g_str_sector > xa.cur_abs_sector + 12) {
+                return 1;
+            }
+        } else {
+            if ((g_str_pace_cnt & 3) != 0) {
+                g_str_pace_cnt++;
+                return 1;
+            }
+        }
+    }
+
     unsigned char sector[SECTOR_SIZE];
     unsigned char* dst = g_str_frame_buf[g_str_frame_idx];
     u_long cur_frame = 0xFFFFFFFFu;
@@ -1052,7 +1096,7 @@ u_long StGetNext(u_long** addr, u_long** header) {
     int scanned = 0;
 
     while (scanned < 512) {
-        if (read_any_sector(g_str_sector, sector) != 0) {
+        if (read_raw_sector(g_str_sector, sector) != 0) {
             g_str_active = 0;
             return 1;
         }
@@ -1102,18 +1146,27 @@ u_long StGetNext(u_long** addr, u_long** header) {
         }
 
         size_t off = (size_t)sec_count * 2016;
-        if (off + 2016 <= STR_MAX_FRAME_BYTES) {
+        if (off + 2016 <= STR_MAX_FRAME_BYTES - 4) {
             memcpy(dst + off, &sector[0x38], 2016);
         }
         got_chunks++;
 
         if (got_chunks >= expected_chunks) {
+            // Append 0xFFFF sentinel at the end of the assembled frame for DecDCTvlc.
+            size_t end_off = (size_t)expected_chunks * 2016;
+            if (end_off + 4 <= STR_MAX_FRAME_BYTES) {
+                dst[end_off + 0] = 0xFF;
+                dst[end_off + 1] = 0xFF;
+                dst[end_off + 2] = 0xFF;
+                dst[end_off + 3] = 0xFF;
+            }
             if (g_str_func1) {
                 g_str_func1();
             }
             if (addr) *addr = (u_long*)dst;
             if (header) *header = (u_long*)&g_str_header;
             g_str_frame_idx ^= 1;
+            g_str_pace_cnt++;
             return 0;
         }
     }
