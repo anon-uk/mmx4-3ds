@@ -28,6 +28,9 @@ void mmx4_3ds_hud_update_fps(void);
 void mmx4_3ds_hud_set_disc(const char* path);
 void mmx4_3ds_hud_set_status(const char* status);
 
+// Queue a 3DS button glyph (0=Y,1=X,2=B,3=A,4=L,5=ZL,6=R,7=ZR) for the Key Config menu.
+void mmx4_3ds_queue_button_glyph(int button_index, int x, int y, int locked);
+
 // Clean shutdown invoked when exiting via HOME menu or SELECT+START.
 void mmx4_3ds_shutdown(void);
 

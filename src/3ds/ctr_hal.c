@@ -163,7 +163,7 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
 
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspChnReset(0);
-    ndspChnSetInterp(0, NDSP_INTERP_NONE);
+    ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
     ndspChnSetRate(0, AUDIO_SAMPLE_RATE);
     ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
     float mix[12] = {1.0f, 1.0f};

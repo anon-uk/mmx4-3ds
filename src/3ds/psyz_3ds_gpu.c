@@ -587,6 +587,109 @@ static void RasterSprite(const SwVertex* origin, int w, int h, int u, int v,
                       textured, raw_texture, semi, cur_tpage, clut);
 }
 
+// 3DS button glyph overlay for Key Config menu (replaces PS1 Square/Triangle/Cross/Circle/L1/L2/R1/R2).
+#define MAX_3DS_GLYPHS 16
+typedef struct {
+    int button; // 0=Y, 1=X, 2=B, 3=A, 4=L, 5=ZL, 6=R, 7=ZR
+    int x, y;
+    int locked;
+} ButtonGlyph3ds;
+
+static ButtonGlyph3ds g_3ds_glyphs[MAX_3DS_GLYPHS];
+static int g_3ds_glyph_count = 0;
+
+void mmx4_3ds_queue_button_glyph(int button_index, int x, int y, int locked) {
+    if (g_3ds_glyph_count < MAX_3DS_GLYPHS && button_index >= 0 && button_index < 8) {
+        g_3ds_glyphs[g_3ds_glyph_count++] = (ButtonGlyph3ds){button_index, x, y, locked};
+    }
+}
+
+// 5x7 crisp bitmap font for characters: Y, X, B, A, L, R, Z
+static const uint8_t glyph_font_5x7[7][7] = {
+    {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, // 0: Y
+    {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // 1: X
+    {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, // 2: B
+    {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // 3: A
+    {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, // 4: L
+    {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, // 5: R
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, // 6: Z
+};
+
+static void DrawGlyphChar(int vx0, int vy0, int ch, u16 color) {
+    const uint8_t* rows = glyph_font_5x7[ch];
+    for (int r = 0; r < 7; r++) {
+        int vy = vy0 + r;
+        if ((unsigned)vy >= VRAM_H) continue;
+        u16* out = &vram[vy * VRAM_W];
+        uint8_t bits = rows[r];
+        for (int c = 0; c < 5; c++) {
+            if (bits & (1u << (4 - c))) {
+                int vx = vx0 + c;
+                if ((unsigned)vx < VRAM_W) {
+                    out[vx] = color;
+                }
+            }
+        }
+    }
+}
+
+static void RenderQueued3dsGlyphs(int disp_x, int disp_y) {
+    if (g_3ds_glyph_count == 0) {
+        return;
+    }
+    // New 3DS button colors (RGB555): Y=green, X=blue, B=yellow, A=red, L/R=silver, ZL/ZR=slate
+    static const u16 btn_fill[8] = {
+        (4  | (24 << 5) | (8  << 10)), // 0: Y (Green)
+        (6  | (14 << 5) | (30 << 10)), // 1: X (Blue)
+        (28 << 0) | (24 << 5) | (4 << 10), // 2: B (Yellow)
+        (29 | (6  << 5) | (6  << 10)), // 3: A (Red)
+        (16 | (18 << 5) | (22 << 10)), // 4: L (Silver)
+        (10 | (12 << 5) | (16 << 10)), // 5: ZL (Slate)
+        (16 | (18 << 5) | (22 << 10)), // 6: R (Silver)
+        (10 | (12 << 5) | (16 << 10)), // 7: ZR (Slate)
+    };
+    const u16 locked_fill = (8 | (8 << 5) | (10 << 10));
+    const u16 border_col = (28 | (28 << 5) | (30 << 10));
+    const u16 text_col = (31 | (31 << 5) | (31 << 10));
+    const u16 text_dark = (2 | (2 << 5) | (4 << 10));
+
+    for (int i = 0; i < g_3ds_glyph_count; i++) {
+        ButtonGlyph3ds g = g_3ds_glyphs[i];
+        bool is_two_char = (g.button == 5 || g.button == 7); // ZL / ZR
+        bool is_shoulder = (g.button >= 4);
+        int w = is_two_char ? 19 : (is_shoulder ? 15 : 13);
+        int h = 11;
+        int x0 = disp_x + g.x - (w / 2);
+        int y0 = disp_y + g.y - 5;
+        u16 fill = g.locked ? locked_fill : btn_fill[g.button];
+        u16 fg = (!g.locked && g.button == 2) ? text_dark : text_col;
+
+        // Draw rounded pill badge
+        for (int py = 0; py < h; py++) {
+            int vy = y0 + py;
+            if ((unsigned)vy >= VRAM_H) continue;
+            u16* row = &vram[vy * VRAM_W];
+            int inset = (py == 0 || py == h - 1) ? 2 : ((py == 1 || py == h - 2) ? 1 : 0);
+            for (int px = inset; px < w - inset; px++) {
+                int vx = x0 + px;
+                if ((unsigned)vx >= VRAM_W) continue;
+                bool is_edge = (py == 0 || py == h - 1 || px == inset || px == w - inset - 1);
+                row[vx] = is_edge ? border_col : fill;
+            }
+        }
+
+        // Draw centered label text
+        if (is_two_char) {
+            DrawGlyphChar(x0 + 4, y0 + 2, 6, fg); // Z
+            DrawGlyphChar(x0 + 10, y0 + 2, g.button == 5 ? 4 : 5, fg); // L or R
+        } else {
+            static const int ch_map[8] = {0, 1, 2, 3, 4, 4, 5, 5};
+            DrawGlyphChar(x0 + (w - 5) / 2, y0 + 2, ch_map[g.button], fg);
+        }
+    }
+    g_3ds_glyph_count = 0;
+}
+
 // Cache-friendly tiled transpose to the 3DS 400x240 RGB565 top framebuffer.
 // 3DS framebuffer is rotated 90 deg CCW: pixel (dx, dy) -> fb[dx * 240 + (239 - dy)].
 static void PresentTopScreen(void) {
@@ -596,6 +699,7 @@ static void PresentTopScreen(void) {
     }
 
     if (!disp_on) {
+        g_3ds_glyph_count = 0;
         memset(fb, 0, TOP_SCREEN_W * TOP_SCREEN_H * sizeof(uint16_t));
         ctr_hal_present_frame();
         return;
@@ -603,6 +707,7 @@ static void PresentTopScreen(void) {
 
     int sx = display_area.x;
     int sy = display_area.y;
+    RenderQueued3dsGlyphs(sx, sy);
     int sw = display_size.x > 0 ? display_size.x : 320;
     int sh = display_size.y > 0 ? display_size.y : 240;
 

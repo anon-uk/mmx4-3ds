@@ -23,7 +23,7 @@ set(PSYZ_3DS_SOURCES
     "${PSYZ_ROOT}/src/psyz/libgte.c"
     "${PSYZ_ROOT}/src/psyz/libgte_sw_sqrt.c"
     "${PSYZ_ROOT}/src/psyz/libgs.c"
-    "${PSYZ_ROOT}/src/psyz/disc.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_disc.c"
     "${PSYZ_ROOT}/src/psyz/libcd.c"
     "${PSYZ_DECOMP}/src/libcd/iso9660.c"
     "${PSYZ_DECOMP}/src/libcd/sys.c"

@@ -155,6 +155,10 @@ void menu_text_highlight(struct UnkObj* self)
 void func_800D3798(struct UnkObj* self);
 #endif
 
+#ifdef __3DS__
+extern void mmx4_3ds_queue_button_glyph(int button_index, int x, int y, int locked);
+#endif
+
 #ifndef VERSION_DEMO
 void func_800D3798(struct UnkObj* self)
 {
@@ -163,6 +167,7 @@ void func_800D3798(struct UnkObj* self)
     u32 i;
     s32 bit;
     u8 button;
+    int locked = 0;
 
     mask = menu_button_bits_a[self->unk2];
     for (i = 0; (u8)i < 16; i++) {
@@ -180,10 +185,20 @@ void func_800D3798(struct UnkObj* self)
     }
     self->unk42 = MENU_TEXT_PALETTE;
     if (main_bss_state.character_mode == 0 && engine_obj.cur_character != 0 && self->unk2 < 7) {
-        if (self->unk2 >= 5)
+        if (self->unk2 >= 5) {
             self->unk42 = MENU_TEXT_LOCKED_PALETTE;
+            locked = 1;
+        }
     }
+#ifdef __3DS__
+    if (button < 8) {
+        mmx4_3ds_queue_button_glyph((int)button, 224, self->y_pos.i.hi, locked);
+    }
+    self->on_screen = 0;
+#else
+    (void)locked;
     is_on_screen(self);
+#endif
 }
 #endif
 
