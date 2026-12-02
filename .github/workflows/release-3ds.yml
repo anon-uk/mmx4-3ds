@@ -1,0 +1,116 @@
+name: Release 3DS CIA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name'
+        required: true
+        default: 'v0.1.0-3ds'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Init psyz submodule
+        run: git submodule update --init --depth=1 tools/psyz
+
+      - name: Build 3DS ELF and 3DSX (US)
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
+            devkitpro/devkitarm:latest bash -c "
+              cmake -S . -B build-3ds-us -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DMMX4_PC_VERSION=us &&
+              cmake --build build-3ds-us -j\$(nproc)
+            "
+          cp build-3ds-us/mmx4_3ds.3dsx build-3ds-us/mmx4_3ds_us.3dsx
+
+      - name: Install makerom, bannertool, and qrencode
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qrencode unzip
+          mkdir -p /tmp/ctr-tools
+          curl -sL https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip -o /tmp/ctr-tools/makerom.zip
+          unzip -o /tmp/ctr-tools/makerom.zip -d /tmp/ctr-tools
+          chmod +x /tmp/ctr-tools/makerom
+          curl -sL https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz -o /tmp/ctr-tools/bannertool.tar.gz
+          tar -xzf /tmp/ctr-tools/bannertool.tar.gz -C /tmp/ctr-tools
+          chmod +x /tmp/ctr-tools/bannertool-1.2.3-linux/bannertool
+
+      - name: Package CIA and generate FBI QR code
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          /tmp/ctr-tools/bannertool-1.2.3-linux/bannertool makebanner \
+            -i 3ds/cia/banner.png -a 3ds/cia/banner.wav \
+            -o build-3ds-us/banner.bin
+          /tmp/ctr-tools/bannertool-1.2.3-linux/bannertool makesmdh \
+            -s "Mega Man X4" -l "Mega Man X4 (3DS Port - US)" \
+            -p "sozud / mmx4-3ds" -i 3ds/cia/icon.png \
+            -o build-3ds-us/icon.bin
+          /tmp/ctr-tools/makerom -f cia \
+            -o build-3ds-us/mmx4_3ds_us.cia \
+            -rsf 3ds/cia/mmx4.rsf -target t -exefslogo \
+            -elf build-3ds-us/mmx4_3ds.elf \
+            -icon build-3ds-us/icon.bin \
+            -banner build-3ds-us/banner.bin
+
+          CIA_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/mmx4_3ds_us.cia"
+          qrencode -s 10 -m 4 -l M -o build-3ds-us/mmx4_3ds_us_fbi_qr.png "${CIA_URL}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          CIA_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/mmx4_3ds_us.cia"
+          QR_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/mmx4_3ds_us_fbi_qr.png"
+
+          cat > /tmp/release_notes.md <<EOF
+          ## Mega Man X4 — Nintendo 3DS Port (US)
+
+          Native Nintendo 3DS port of [sozud/mmx4](https://github.com/sozud/mmx4) built with devkitARM, \`libctru\`, and a custom 3DS Psy-Z backend.
+
+          ### FBI Remote Install QR Code (\`mmx4_3ds_us.cia\`)
+
+          Open **FBI** on your Nintendo 3DS → **Remote Install** → **Scan QR Code**:
+
+          ![FBI QR Code](${QR_URL})
+
+          Direct CIA download: ${CIA_URL}
+
+          ### Required Game Files (Not Included)
+
+          Place your own PlayStation *Mega Man X4* (US) disc image (\`.cue\` + \`.bin\`) on your 3DS SD card at:
+          - \`sdmc:/3ds/mmx4/mmx4.us.cue\` (or \`sdmc:/3ds/mmx4/mmx4.cue\`)
+
+          For audio on real hardware, ensure \`sdmc:/3ds/dspfirm.cdc\` is dumped (via DSP1 or Luma3DS Rosalina menu).
+
+          ### Controls
+          - **D-Pad / Circle Pad**: Move
+          - **B / Y**: Jump / Buster (Saber)
+          - **A / X**: Dash / Special
+          - **L / R**: Weapon Switch
+          - **SELECT + R**: Toggle 1:1 (320×240) / Full Top Screen (400×240)
+          - **SELECT + START** (or **HOME**): Exit
+          EOF
+
+          gh release create "${TAG_NAME}" \
+            --title "Mega Man X4 — Nintendo 3DS Port (${TAG_NAME})" \
+            --notes-file /tmp/release_notes.md \
+            build-3ds-us/mmx4_3ds_us.cia \
+            build-3ds-us/mmx4_3ds_us.3dsx \
+            build-3ds-us/mmx4_3ds_us_fbi_qr.png
