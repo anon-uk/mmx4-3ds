@@ -44,11 +44,16 @@ typedef struct {
     int weapon_energy[9];  // 0..48
     int has_tank[3];       // E-Tank 1, E-Tank 2, W-Tank
     int tank_energy[3];    // 0..32
+    const uint8_t* title_frames; // SP_TITLE_FRAMES for authentic VRAM weapon icons
 } Mmx4HudSnapshot;
 
 void mmx4_3ds_bridge_snapshot(Mmx4HudSnapshot* out);
 void mmx4_3ds_bridge_equip_weapon(int weapon_id);
 void mmx4_3ds_bridge_use_tank(int tank_idx);
+
+// Blit an authentic MMX4 pause/weapon menu sprite from PS1 VRAM (base 0x1D60) to bottom RGB565 FB.
+int mmx4_3ds_blit_vram_sprite_to_bottom(
+    const uint8_t* archive, int tile, int dst_x, int dst_y, uint8_t clut_byte, uint16_t* bot_fb);
 
 // Queue a 3DS button glyph (0=Y,1=X,2=B,3=A,4=L,5=ZL,6=R,7=ZR) for the Key Config menu.
 void mmx4_3ds_queue_button_glyph(int button_index, int x, int y, int locked);

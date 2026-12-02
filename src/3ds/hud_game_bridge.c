@@ -32,6 +32,7 @@ void mmx4_3ds_bridge_snapshot(Mmx4HudSnapshot* out) {
     for (int t = 0; t < 3; t++) {
         out->tank_energy[t] = TANK_VALUE(engine_obj.sub_tanks[t]);
     }
+    out->title_frames = (const uint8_t*)SP_TITLE_FRAMES;
 }
 
 void mmx4_3ds_bridge_equip_weapon(int weapon_id) {

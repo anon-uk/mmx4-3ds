@@ -265,8 +265,24 @@ static void draw_weapons_tab(uint16_t* fb, const Mmx4HudSnapshot* s) {
         uint16_t acc = unlocked ? weapon_accent[i] : COL_DIM_TEXT;
         bot_fill_rect(fb, bx + 4, by + 5, bw - 8, 4, acc);
 
-        // Weapon name
-        bot_draw_text_centered(fb, bx, by + 16, bw, names[i], unlocked ? COL_WHITE : COL_DIM_TEXT);
+        // Try blitting the authentic Mega Man X4 weapon icon sprite from PS1 VRAM!
+        // D_800F1AD8 tile indices: 0x19 (X-Buster), 0x1B..0x22 (8 Maverick weapons)
+        static const int vram_icon_tile[9] = {0x19, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22};
+        static const uint8_t vram_icon_clut[9] = {0x4C, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55};
+        static const uint8_t vram_icon_alt[9]  = {0x56, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F};
+        int drew_icon = 0;
+        if (s->in_stage && unlocked && s->title_frames) {
+            uint8_t clut_b = equipped ? vram_icon_alt[i] : vram_icon_clut[i];
+            drew_icon = mmx4_3ds_blit_vram_sprite_to_bottom(
+                s->title_frames, vram_icon_tile[i], bx + 18, by + 24, clut_b, fb);
+        }
+
+        // Weapon name (shifted right if authentic sprite icon was drawn on left)
+        if (drew_icon > 0) {
+            bot_draw_text(fb, bx + 32, by + 16, names[i], unlocked ? COL_WHITE : COL_DIM_TEXT);
+        } else {
+            bot_draw_text_centered(fb, bx, by + 16, bw, names[i], unlocked ? COL_WHITE : COL_DIM_TEXT);
+        }
 
         // Energy bar or status text
         if (!unlocked) {
@@ -275,7 +291,10 @@ static void draw_weapons_tab(uint16_t* fb, const Mmx4HudSnapshot* s) {
             bot_draw_text_centered(fb, bx, by + 34, bw, equipped ? "EQUIPPED" : "READY",
                                    equipped ? COL_GOLD : COL_CYAN);
         } else {
-            int bar_x = bx + 10, bar_y = by + 35, bar_w = bw - 20, bar_h = 8;
+            int bar_x = bx + (drew_icon > 0 ? 32 : 10);
+            int bar_y = by + 35;
+            int bar_w = bw - (drew_icon > 0 ? 38 : 20);
+            int bar_h = 8;
             bot_draw_box(fb, bar_x, bar_y, bar_w, bar_h, COL_BG, COL_GRAY);
             int ew = (s->weapon_energy[i] * (bar_w - 4)) / 48;
             if (ew > bar_w - 4) ew = bar_w - 4;
@@ -329,7 +348,7 @@ static void draw_options_tab(uint16_t* fb) {
     bot_draw_text_centered(fb, 60, 214, 200, "EXIT TO HOME MENU", COL_WHITE);
 }
 
-static void redraw_hud(const Mmx4HudSnapshot* s) {
+static void redraw_hud(const Mmx4HudSnapshot* s, bool flush_now) {
     uint16_t* fb = ctr_hal_get_bottom_fb();
     if (!fb) {
         return;
@@ -361,13 +380,15 @@ static void redraw_hud(const Mmx4HudSnapshot* s) {
         draw_options_tab(fb);
     }
 
-    ctr_hal_present_bottom();
+    if (flush_now) {
+        ctr_hal_present_bottom();
+    }
 }
 
 void mmx4_3ds_hud_init(void) {
     memset(&g_last_snap, 0, sizeof(g_last_snap));
     g_force_redraw = true;
-    redraw_hud(&g_last_snap);
+    redraw_hud(&g_last_snap, true);
 }
 
 void mmx4_3ds_hud_set_disc(const char* path) {
@@ -470,6 +491,6 @@ void mmx4_3ds_hud_tick(void) {
         g_last_show_fps = mmx4_3ds_show_fps;
         g_last_tab = g_tab;
         g_force_redraw = false;
-        redraw_hud(&snap);
+        redraw_hud(&snap, false);
     }
 }

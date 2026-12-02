@@ -76,8 +76,11 @@ elseif(WIN32)
 else()
     target_sources(mmx4_game PRIVATE src/pc/playerdump.c)
 endif()
-target_compile_definitions(mmx4_game PUBLIC MMX4_PC=1 __psyz=1 SKIP_MDEC=1
+target_compile_definitions(mmx4_game PUBLIC MMX4_PC=1 __psyz=1
     VERSION_${MMX4_PC_VERSION_UPPER}=1)
+if(NOT NINTENDO_3DS)
+    target_compile_definitions(mmx4_game PUBLIC SKIP_MDEC=1)
+endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(mmx4_game PUBLIC
         -ffunction-sections -fdata-sections

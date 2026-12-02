@@ -603,20 +603,27 @@ void func_80026AA0(s32 layer)
             s32 wty = start_world_ty + (s32)row;
             s32 by = wty >> 4;
             s32 iy = wty & 15;
+            s32 row_base = layer * layout_size + layout_width * by;
+            s32 cached_bx = -9999;
+            const u16* block_row = NULL;
             sprite_x = start_x;
             for (column = 0; column < 26; column++) {
                 s32 wtx = start_world_tx + (s32)column;
                 entry = 0;
                 if (wtx >= 0 && wty >= 0) {
                     s32 bx = wtx >> 4;
-                    s32 ix = wtx & 15;
-                    if (bx < (s32)layout_width) {
-                        u8 block = mmx4_pc_read_bg_tilemap(
-                            SP_BG_TILEMAP,
-                            layer * layout_size + layout_width * by + bx);
-                        if (block != 0) {
-                            entry = (SP_BG_TILE_PIXELS + block * 256 + iy * 16)[ix];
+                    if (bx != cached_bx) {
+                        cached_bx = bx;
+                        block_row = NULL;
+                        if (bx < (s32)layout_width) {
+                            u8 block = mmx4_pc_read_bg_tilemap(SP_BG_TILEMAP, row_base + bx);
+                            if (block != 0) {
+                                block_row = SP_BG_TILE_PIXELS + block * 256 + iy * 16;
+                            }
                         }
+                    }
+                    if (block_row != NULL) {
+                        entry = block_row[wtx & 15];
                     }
                 }
                 if (entry != 0) {

@@ -24,7 +24,7 @@ set(PSYZ_3DS_SOURCES
     "${PSYZ_ROOT}/src/psyz/libgte_sw_sqrt.c"
     "${PSYZ_ROOT}/src/psyz/libgs.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_disc.c"
-    "${PSYZ_ROOT}/src/psyz/libcd.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_libcd.c"
     "${PSYZ_DECOMP}/src/libcd/iso9660.c"
     "${PSYZ_DECOMP}/src/libcd/sys.c"
     "${PSYZ_DECOMP}/src/libcd/toc.c"
@@ -132,7 +132,7 @@ set(PSYZ_3DS_SOURCES
     "${PSYZ_DECOMP}/src/libsnd/vs_vtc.c"
     "${PSYZ_ROOT}/src/psyz/libsnd.c"
     "${PSYZ_ROOT}/src/psyz/libsn.c"
-    "${PSYZ_ROOT}/src/psyz/libpress.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_libpress.c"
     "${PSYZ_ROOT}/src/psyz/psyz_spu.c"
     # Nintendo 3DS platform backend
     "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/ctr_hal.c"

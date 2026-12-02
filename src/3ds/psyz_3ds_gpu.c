@@ -49,6 +49,7 @@ static u16 fb400[2][TOP_SCREEN_W * TOP_SCREEN_H];
 static bool is_init = false;
 static bool disp_on = false;
 static bool is_pal = false;
+static bool is_rgb24 = false;
 static Point display_area = {0, 0};
 static Point display_size = {320, 240};
 static Point draw_offset = {0, 0};
@@ -728,6 +729,56 @@ static void RenderQueued3dsGlyphsToBuf(u16* buf, int stride, int max_w, int max_
     g_3ds_glyph_count = 0;
 }
 
+int mmx4_3ds_blit_vram_sprite_to_bottom(
+    const uint8_t* archive, int tile, int dst_x, int dst_y, uint8_t clut_byte, uint16_t* bot_fb) {
+    if (!archive || !bot_fb || tile < 0 || tile > 64) {
+        return 0;
+    }
+    const uint16_t* frame = (const uint16_t*)(archive + tile * 4);
+    uint16_t count = frame[0];
+    if (count == 0 || count > 32) {
+        return 0;
+    }
+    const uint8_t* pieces = archive + (size_t)frame[1] * 4;
+    uint16_t base_clut = (uint16_t)((clut_byte & 0xF) | (((clut_byte >> 4) + 0x1E0) << 6));
+    int drawn = 0;
+
+    for (uint16_t p = 0; p < count; p++, pieces += 4) {
+        uint8_t flags = pieces[0];
+        uint16_t tex = (uint16_t)(0x1D60 + (pieces[1] | ((flags & 3) << 8)));
+        int u0 = (tex << 4) & 0xFF;
+        int v0 = tex & 0xF0;
+        int tpage = tex >> 8;
+        int tx = (tpage & 0xF) * 64;
+        int ty_base = ((tpage >> 4) & 1) * 256;
+        uint16_t clut = (uint16_t)(base_clut + ((flags & 0xC) >> 2));
+        int clut_x = (clut & 0x3F) * 16;
+        const u16* clut_row = &vram[((clut >> 6) & 511) * VRAM_W];
+
+        int ox = dst_x + (int8_t)pieces[2];
+        int oy = dst_y + (int8_t)pieces[3];
+
+        for (int py = 0; py < 16; py++) {
+            int by = oy + py;
+            if ((unsigned)by >= 240) continue;
+            const u16* tex_row = &vram[((ty_base + ((v0 + py) & 0xFF)) & 511) * VRAM_W];
+            for (int px = 0; px < 16; px++) {
+                int bx = ox + px;
+                if ((unsigned)bx >= 320) continue;
+                int tu = (u0 + px) & 0xFF;
+                u16 packed = tex_row[(tx + (tu >> 2)) & 1023];
+                int idx = (packed >> ((tu & 3) * 4)) & 15;
+                u16 texel = clut_row[(clut_x + idx) & 1023];
+                if (texel != 0) {
+                    bot_fb[bx * 240 + (239 - by)] = PsxToRgb565(texel);
+                    drawn++;
+                }
+            }
+        }
+    }
+    return drawn;
+}
+
 static void PresentTopScreen(void) {
     uint16_t* fb = ctr_hal_get_top_fb();
     if (!fb) {
@@ -737,6 +788,39 @@ static void PresentTopScreen(void) {
     if (!disp_on) {
         g_3ds_glyph_count = 0;
         memset(fb, 0, TOP_SCREEN_W * TOP_SCREEN_H * sizeof(uint16_t));
+        ctr_hal_present_frame();
+        return;
+    }
+
+    // 24-bit RGB888 display mode (used by PS1 MDEC FMV cutscenes!)
+    if (is_rgb24) {
+        int sx = display_area.x;
+        int sy = display_area.y;
+        int sw = display_size.x > 0 ? display_size.x : 320;
+        int sh = display_size.y > 0 ? display_size.y : 240;
+        if (sw > TOP_SCREEN_W) sw = TOP_SCREEN_W;
+        if (sh > TOP_SCREEN_H) sh = TOP_SCREEN_H;
+        int x_off = (TOP_SCREEN_W - sw) / 2;
+        int y_off = (TOP_SCREEN_H - sh) / 2;
+        if (x_off > 0) {
+            memset(fb, 0, (size_t)x_off * TOP_SCREEN_H * sizeof(uint16_t));
+            memset(fb + (x_off + sw) * TOP_SCREEN_H, 0,
+                   (size_t)(TOP_SCREEN_W - (x_off + sw)) * TOP_SCREEN_H * sizeof(uint16_t));
+        }
+        for (int y = 0; y < sh; y++) {
+            int vy = sy + y;
+            if ((unsigned)vy >= VRAM_H) continue;
+            const uint8_t* src = (const uint8_t*)&vram[vy * VRAM_W + sx];
+            uint16_t* dst = fb + x_off * TOP_SCREEN_H + (TOP_SCREEN_H - 1 - (y_off + y));
+            for (int x = 0; x < sw; x++) {
+                uint8_t r = src[0];
+                uint8_t g = src[1];
+                uint8_t b = src[2];
+                src += 3;
+                *dst = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+                dst += TOP_SCREEN_H;
+            }
+        }
         ctr_hal_present_frame();
         return;
     }
@@ -752,13 +836,16 @@ static void PresentTopScreen(void) {
         u16* src_fb = fb400[disp_buf];
         RenderQueued3dsGlyphsToBuf(src_fb, TOP_SCREEN_W, TOP_SCREEN_W, TOP_SCREEN_H, WIDE_MARGIN_X, 0);
 
-        // Native 1:1 400x240 -> 3DS Top Screen (zero stretching, row-major read -> column-major write)
         for (int y = 0; y < TOP_SCREEN_H; y++) {
             const u16* src = &src_fb[y * TOP_SCREEN_W];
             uint16_t* dst = fb + (TOP_SCREEN_H - 1 - y);
-            for (int x = 0; x < TOP_SCREEN_W; x++) {
-                *dst = PsxToRgb565(src[x]);
-                dst += TOP_SCREEN_H;
+            for (int x = 0; x < TOP_SCREEN_W; x += 4) {
+                dst[0 * TOP_SCREEN_H] = PsxToRgb565(src[0]);
+                dst[1 * TOP_SCREEN_H] = PsxToRgb565(src[1]);
+                dst[2 * TOP_SCREEN_H] = PsxToRgb565(src[2]);
+                dst[3 * TOP_SCREEN_H] = PsxToRgb565(src[3]);
+                src += 4;
+                dst += 4 * TOP_SCREEN_H;
             }
         }
         ctr_hal_present_frame();
@@ -868,15 +955,15 @@ int Psyz_VideoVSync(int mode) {
     last_vsync_ms = now;
 
     if (mode == 0) {
-        PresentTopScreen();
         mmx4_3ds_hud_tick();
+        PresentTopScreen();
         if (vsync_mode != PSYZ_VSYNC_LIMITLESS && vsync_mode != PSYZ_VSYNC_OFF) {
             ctr_hal_wait_vblank();
         }
         total_frames++;
         fps_frame_count++;
         uint64_t dt = now - fps_window_start_ms;
-        if (dt >= 500) {
+        if (dt >= 1000) {
             mmx4_3ds_current_fps = (float)fps_frame_count * 1000.0f / (float)dt;
             fps_frame_count = 0;
             fps_window_start_ms = now;
@@ -1019,6 +1106,7 @@ void Draw_SetDisplayMode(DisplayMode* mode) {
                          : widths[mode->horizontal_resolution & 3];
     display_size.y = mode->vertical_resolution ? 480 : 240;
     is_pal = mode->pal != 0;
+    is_rgb24 = mode->rgb24 != 0;
 }
 
 void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
@@ -1072,6 +1160,9 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
                     }
                 }
             }
+        }
+        if (mmx4_3ds_display_mode == MMX4_3DS_DISPLAY_TRUE_WIDESCREEN && !is_rgb24) {
+            return;
         }
     }
 
