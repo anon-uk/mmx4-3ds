@@ -2,7 +2,7 @@ name: Build 3DS
 
 on:
   push:
-    branches: [main]
+    branches: [main, 3ds-port]
   pull_request:
   workflow_dispatch:
 
@@ -30,13 +30,41 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DMMX4_PC_VERSION=${{ matrix.version }}
 
-      - name: Build (${{ matrix.version }})
+      - name: Build 3DSX (${{ matrix.version }})
         run: cmake --build build-3ds-${{ matrix.version }} -j$(nproc)
 
-      - name: Upload 3DSX artifact
+      - name: Install makerom and bannertool
+        run: |
+          mkdir -p /tmp/ctr-tools
+          curl -sL https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip -o /tmp/ctr-tools/makerom.zip
+          unzip -o /tmp/ctr-tools/makerom.zip -d /tmp/ctr-tools
+          chmod +x /tmp/ctr-tools/makerom
+          curl -sL https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz -o /tmp/ctr-tools/bannertool.tar.gz
+          tar -xzf /tmp/ctr-tools/bannertool.tar.gz -C /tmp/ctr-tools
+          chmod +x /tmp/ctr-tools/bannertool-1.2.3-linux/bannertool
+
+      - name: Package CIA (${{ matrix.version }})
+        run: |
+          VER_UPPER=$(echo "${{ matrix.version }}" | tr '[:lower:]' '[:upper:]')
+          /tmp/ctr-tools/bannertool-1.2.3-linux/bannertool makebanner \
+            -i 3ds/cia/banner.png -a 3ds/cia/banner.wav \
+            -o build-3ds-${{ matrix.version }}/banner.bin
+          /tmp/ctr-tools/bannertool-1.2.3-linux/bannertool makesmdh \
+            -s "Mega Man X4" -l "Mega Man X4 (3DS Port - ${VER_UPPER})" \
+            -p "sozud / mmx4-3ds" -i 3ds/cia/icon.png \
+            -o build-3ds-${{ matrix.version }}/icon.bin
+          /tmp/ctr-tools/makerom -f cia \
+            -o build-3ds-${{ matrix.version }}/mmx4_3ds_${{ matrix.version }}.cia \
+            -rsf 3ds/cia/mmx4.rsf -target t -exefslogo \
+            -elf build-3ds-${{ matrix.version }}/mmx4_3ds.elf \
+            -icon build-3ds-${{ matrix.version }}/icon.bin \
+            -banner build-3ds-${{ matrix.version }}/banner.bin
+
+      - name: Upload 3DSX & CIA artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mmx4-3ds-${{ matrix.version }}
           path: |
             build-3ds-${{ matrix.version }}/mmx4_3ds.3dsx
+            build-3ds-${{ matrix.version }}/mmx4_3ds_${{ matrix.version }}.cia
             build-3ds-${{ matrix.version }}/mmx4_3ds.smdh

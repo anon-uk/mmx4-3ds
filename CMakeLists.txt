@@ -129,6 +129,7 @@ if(NINTENDO_3DS)
         NAME "Mega Man X4"
         DESCRIPTION "Mega Man X4 (3DS Port - ${MMX4_PC_VERSION_UPPER})"
         AUTHOR "sozud / mmx4-3ds"
+        ICON "${CMAKE_CURRENT_SOURCE_DIR}/3ds/cia/icon.png"
     )
     ctr_create_3dsx(mmx4_3ds
         SMDH "${CMAKE_CURRENT_BINARY_DIR}/mmx4_3ds.smdh"
