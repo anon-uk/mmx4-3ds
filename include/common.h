@@ -79,7 +79,11 @@ __asm__(".include \"macro.inc\"\n");
 
 #define ABS(A, B) (((A) - (B) < 0) ? -((A) - (B)) : (A) - (B))
 
+#ifdef __3DS__
+#define ON_SCREEN_X(X, W) ((u16)((X) + (W) + 48) < (u16)((W) + ((W) + SCREEN_WIDTH + 96)))
+#else
 #define ON_SCREEN_X(X, W) ((u16)((X) + (W)) < (u16)((W) + ((W) + SCREEN_WIDTH)))
+#endif
 #define ON_SCREEN_Y(Y, H) ((u16)((Y) + (H)) < (u16)((H) + ((H) + SCREEN_HEIGHT)))
 
 #if defined(MMX4_SHC_LAYOUT_CHECKS)

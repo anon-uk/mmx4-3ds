@@ -2473,7 +2473,11 @@ struct Unk16 {
 
 #ifndef MMX4_SATURN
 struct BgDrawRelated {
+#ifdef __3DS__
+    SPRT_16 sprites[0x600];
+#else
     SPRT_16 sprites[0x400];
+#endif
 };
 
 struct MainPrimitiveBuffer {

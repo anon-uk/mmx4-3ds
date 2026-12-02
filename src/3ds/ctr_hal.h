@@ -27,13 +27,16 @@ void ctr_hal_exit(void);
 bool ctr_hal_apt_main_loop(void);
 uint64_t ctr_hal_get_time_ms(void);
 
-// Top screen video (400x240 RGB565, column-major rotated 90 deg CCW)
+// Top screen (400x240 RGB565) & Bottom screen (320x240 RGB565), rotated 90 deg CCW
 uint16_t* ctr_hal_get_top_fb(void);
+uint16_t* ctr_hal_get_bottom_fb(void);
 void ctr_hal_present_frame(void);
+void ctr_hal_present_bottom(void);
 void ctr_hal_wait_vblank(void);
 
-// Input
+// Input & Touchscreen
 void ctr_hal_hid_scan(uint32_t* held, uint32_t* down, int16_t* cpad_x, int16_t* cpad_y);
+void ctr_hal_touch_state(bool* held, bool* just_pressed, uint16_t* tx, uint16_t* ty);
 
 // Audio (NDSP 44100Hz 16-bit stereo)
 typedef void (*CtrAudioFillFn)(int16_t* dst, int frames);
@@ -41,9 +44,5 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb);
 void ctr_hal_audio_destroy(void);
 void ctr_hal_audio_lock(void);
 void ctr_hal_audio_unlock(void);
-
-// Bottom screen console HUD
-void ctr_hal_console_clear(void);
-void ctr_hal_console_printf(const char* fmt, ...);
 
 #endif // MMX4_CTR_HAL_H

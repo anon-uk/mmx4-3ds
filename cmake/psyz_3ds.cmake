@@ -136,6 +136,7 @@ set(PSYZ_3DS_SOURCES
     "${PSYZ_ROOT}/src/psyz/psyz_spu.c"
     # Nintendo 3DS platform backend
     "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/ctr_hal.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/hud_3ds.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_audio.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_file.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds/psyz_3ds_gpu.c"

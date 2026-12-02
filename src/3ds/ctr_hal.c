@@ -2,8 +2,6 @@
 #include "platform_3ds.h"
 
 #include <3ds.h>
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
 
 #define AUDIO_SAMPLE_RATE 44100.0f
@@ -13,7 +11,6 @@
 #define AUDIO_BUF_BYTES (AUDIO_BUF_FRAMES * AUDIO_CHANNELS * sizeof(int16_t))
 
 static bool g_gfx_initialized = false;
-static PrintConsole g_bottom_console;
 
 // NDSP audio state
 static bool g_audio_initialized = false;
@@ -25,6 +22,12 @@ static int16_t* g_audio_pcm = NULL;
 static int16_t g_audio_mix_tmp[AUDIO_BUF_FRAMES * AUDIO_CHANNELS];
 static ndspWaveBuf g_wave_bufs[AUDIO_NUM_BUFS];
 static LightEvent g_audio_event;
+
+// Cached touch state (updated on every hidScanInput)
+static bool g_touch_held = false;
+static bool g_touch_down_pending = false;
+static uint16_t g_touch_x = 0;
+static uint16_t g_touch_y = 0;
 
 static void ndsp_callback(void* userdata) {
     (void)userdata;
@@ -39,7 +42,7 @@ static void audio_thread_main(void* arg) {
             if (g_wave_bufs[i].status == NDSP_WBUF_DONE ||
                 g_wave_bufs[i].status == NDSP_WBUF_FREE) {
                 int16_t* dst = g_audio_pcm + i * (AUDIO_BUF_FRAMES * AUDIO_CHANNELS);
-                if (g_audio_fill_cb) {
+                if (g_audio_fill_cb && !mmx4_3ds_audio_muted) {
                     g_audio_fill_cb(g_audio_mix_tmp, AUDIO_BUF_FRAMES);
                     memcpy(dst, g_audio_mix_tmp, AUDIO_BUF_BYTES);
                 } else {
@@ -64,7 +67,6 @@ void ctr_hal_init(void) {
     if (g_gfx_initialized) {
         return;
     }
-    // Enable New 3DS 804MHz clock + L2 cache (safe no-op on Old 3DS).
     osSetSpeedupEnable(true);
 
     gfxInitDefault();
@@ -72,17 +74,23 @@ void ctr_hal_init(void) {
     gfxSetDoubleBuffering(GFX_TOP, true);
     gfxSet3D(false);
 
-    consoleInit(GFX_BOTTOM, &g_bottom_console);
-    consoleSelect(&g_bottom_console);
+    // Graphical RGB565 bottom screen (single-buffered for crisp instant HUD updates).
+    gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
+    gfxSetDoubleBuffering(GFX_BOTTOM, false);
 
-    // Clear both top framebuffers to black.
+    // Clear top & bottom framebuffers to black.
     for (int i = 0; i < 2; i++) {
-        uint16_t* fb = (uint16_t*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-        if (fb) {
-            memset(fb, 0, 400 * 240 * sizeof(uint16_t));
+        uint16_t* top = (uint16_t*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+        if (top) {
+            memset(top, 0, 400 * 240 * sizeof(uint16_t));
         }
         gfxFlushBuffers();
         gfxSwapBuffers();
+    }
+    uint16_t* bot = (uint16_t*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    if (bot) {
+        memset(bot, 0, 320 * 240 * sizeof(uint16_t));
+        gfxFlushBuffers();
     }
     g_gfx_initialized = true;
 }
@@ -107,9 +115,17 @@ uint16_t* ctr_hal_get_top_fb(void) {
     return (uint16_t*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
 }
 
+uint16_t* ctr_hal_get_bottom_fb(void) {
+    return (uint16_t*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+}
+
 void ctr_hal_present_frame(void) {
     gfxFlushBuffers();
     gfxSwapBuffers();
+}
+
+void ctr_hal_present_bottom(void) {
+    gfxFlushBuffers();
 }
 
 void ctr_hal_wait_vblank(void) {
@@ -118,11 +134,27 @@ void ctr_hal_wait_vblank(void) {
 
 void ctr_hal_hid_scan(uint32_t* held, uint32_t* down, int16_t* cpad_x, int16_t* cpad_y) {
     hidScanInput();
+    uint32_t kheld = hidKeysHeld();
+    uint32_t kdown = hidKeysDown();
+
+    if (kheld & KEY_TOUCH) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        g_touch_held = true;
+        g_touch_x = tp.px;
+        g_touch_y = tp.py;
+        if (kdown & KEY_TOUCH) {
+            g_touch_down_pending = true;
+        }
+    } else {
+        g_touch_held = false;
+    }
+
     if (held) {
-        *held = hidKeysHeld();
+        *held = kheld;
     }
     if (down) {
-        *down = hidKeysDown();
+        *down = kdown;
     }
     if (cpad_x || cpad_y) {
         circlePosition pos;
@@ -136,6 +168,22 @@ void ctr_hal_hid_scan(uint32_t* held, uint32_t* down, int16_t* cpad_x, int16_t* 
     }
 }
 
+void ctr_hal_touch_state(bool* held, bool* just_pressed, uint16_t* tx, uint16_t* ty) {
+    if (held) {
+        *held = g_touch_held;
+    }
+    if (just_pressed) {
+        *just_pressed = g_touch_down_pending;
+        g_touch_down_pending = false;
+    }
+    if (tx) {
+        *tx = g_touch_x;
+    }
+    if (ty) {
+        *ty = g_touch_y;
+    }
+}
+
 int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
     if (g_audio_initialized) {
         return 0;
@@ -144,7 +192,6 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
     LightEvent_Init(&g_audio_event, RESET_ONESHOT);
 
     if (R_FAILED(ndspInit())) {
-        // DSP firmware (sdmc:/3ds/dspfirm.cdc) is missing; run silently.
         mmx4_3ds_audio_active = false;
         return -1;
     }
@@ -173,8 +220,6 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
     g_audio_fill_cb = fill_cb;
     g_audio_stop = false;
 
-    // Prefer dedicated Core 2 on New 3DS; otherwise Core 0 (-2) at higher priority
-    // (avoiding Old 3DS Core 1's 30% CPU throttle which starves 44.1kHz SPU mixing).
     int32_t prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     int32_t audio_prio = prio > 0x18 ? prio - 2 : 0x18;
@@ -227,15 +272,4 @@ void ctr_hal_audio_unlock(void) {
     if (g_audio_initialized) {
         RecursiveLock_Unlock(&g_audio_lock);
     }
-}
-
-void ctr_hal_console_clear(void) {
-    consoleClear();
-}
-
-void ctr_hal_console_printf(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    vprintf(fmt, args);
-    va_end(args);
 }

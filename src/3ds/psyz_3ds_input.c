@@ -50,12 +50,8 @@ static uint16_t map_ctr_to_psx(uint32_t keys, int16_t cx, int16_t cy) {
 }
 
 static void handle_hotkeys(uint32_t held, uint32_t down) {
-    if ((down & CTR_BTN_TOUCH) || ((held & CTR_BTN_SELECT) && (down & CTR_BTN_R))) {
-        mmx4_3ds_display_mode =
-            (mmx4_3ds_display_mode == MMX4_3DS_DISPLAY_PIXEL_PERFECT)
-                ? MMX4_3DS_DISPLAY_STRETCH_FULL
-                : MMX4_3DS_DISPLAY_PIXEL_PERFECT;
-        mmx4_3ds_hud_update();
+    if ((held & CTR_BTN_SELECT) && (down & CTR_BTN_R)) {
+        mmx4_3ds_display_mode = (Mmx43dsDisplayMode)(((int)mmx4_3ds_display_mode + 1) % 3);
     }
     if ((held & CTR_BTN_SELECT) && (down & CTR_BTN_START)) {
         mmx4_3ds_exit_requested = true;

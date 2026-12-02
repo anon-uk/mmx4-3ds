@@ -70,7 +70,7 @@ add_library(mmx4_game OBJECT
     ${MMX4_PC_GAME_SOURCES}
 )
 if(NINTENDO_3DS)
-    target_sources(mmx4_game PRIVATE src/3ds/fibers_3ds.S src/pc/playerdump_win32.c)
+    target_sources(mmx4_game PRIVATE src/3ds/fibers_3ds.S src/3ds/hud_game_bridge.c src/pc/playerdump_win32.c)
 elseif(WIN32)
     target_sources(mmx4_game PRIVATE src/pc/fibers_win32.c src/pc/playerdump_win32.c)
 else()

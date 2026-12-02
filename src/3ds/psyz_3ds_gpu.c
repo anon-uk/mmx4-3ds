@@ -1,9 +1,10 @@
 // Nintendo 3DS PS1 GPU rasterizer and Top Screen presentation backend for Psy-Z.
-// Optimized for ARM11 (ARMv6K + VFPv2):
-// - Zero-division axis-aligned quad fast paths (POLY_FT4 / POLY_F4, flipped & scaled)
-// - Zero-division 32-bit scanline/incremental triangle rasterizer
-// - Register-only RGB555 -> RGB565 conversion (zero 128KB LUT cache thrashing)
-// - Cache-friendly tiled transpose for 400x240 widescreen (default) & 320x240 1:1
+// Supports:
+// - TRUE 400x240 WIDESCREEN (dedicated fb400[2] buffers, zero VRAM texture corruption, 1:1 native pixels)
+// - 1:1 Pixel-Perfect 320x240 centered (4:3)
+// - Stretched 400x240
+// - Zero-division axis-aligned quad fast paths & 32-bit scanline triangles
+// - 3DS Key Config button glyphs (Y/X/B/A/L/ZL/R/ZR)
 #include "ctr_hal.h"
 #include "platform_3ds.h"
 
@@ -21,6 +22,7 @@
 
 #define TOP_SCREEN_W 400
 #define TOP_SCREEN_H 240
+#define WIDE_MARGIN_X 40
 
 typedef struct {
     int x, y;
@@ -38,8 +40,11 @@ typedef struct {
 #define GOURAUD      0x10
 #define TRIANGLE     0x20
 
-// 1MB PS1 VRAM (1024x512 RGB5551)
+// 1MB PS1 VRAM (1024x512 RGB5551) — textures, CLUTs, and classic 320x240 framebuffers
 static u16 vram[VRAM_W * VRAM_H];
+
+// Dedicated 400x240 double-buffered framebuffers for True Widescreen (isolated from VRAM textures!)
+static u16 fb400[2][TOP_SCREEN_W * TOP_SCREEN_H];
 
 static bool is_init = false;
 static bool disp_on = false;
@@ -67,14 +72,53 @@ static uint64_t last_vsync_ms = 0;
 static uint64_t fps_window_start_ms = 0;
 static uint32_t fps_frame_count = 0;
 static uint32_t total_frames = 0;
-static Mmx43dsDisplayMode last_presented_mode = MMX4_3DS_DISPLAY_STRETCH_FULL;
+static Mmx43dsDisplayMode last_presented_mode = MMX4_3DS_DISPLAY_TRUE_WIDESCREEN;
 
-static const int dither_table[4][4] = {
-    {-4,  0, -3,  1},
-    { 2, -2,  3, -1},
-    {-3,  1, -4,  0},
-    { 3, -1,  2, -2},
-};
+typedef struct {
+    u16* buf;
+    int stride;
+    int width;
+    int height;
+    int x_shift;
+    int y_shift;
+    int clip_x0;
+    int clip_y0;
+    int clip_x1;
+    int clip_y1;
+    bool is_wide;
+} RenderTarget;
+
+static inline RenderTarget GetRenderTarget(void) {
+    RenderTarget rt;
+    if (mmx4_3ds_display_mode == MMX4_3DS_DISPLAY_TRUE_WIDESCREEN &&
+        draw_area_start.x < 320) {
+        int b = (draw_area_start.y >= 240) ? 1 : 0;
+        rt.buf = fb400[b];
+        rt.stride = TOP_SCREEN_W;
+        rt.width = TOP_SCREEN_W;
+        rt.height = TOP_SCREEN_H;
+        rt.x_shift = WIDE_MARGIN_X;
+        rt.y_shift = -(b * 240);
+        rt.clip_x0 = (draw_area_start.x <= 0) ? 0 : CLAMP(draw_area_start.x + WIDE_MARGIN_X, 0, TOP_SCREEN_W - 1);
+        rt.clip_x1 = (draw_area_end.x >= 319) ? (TOP_SCREEN_W - 1) : CLAMP(draw_area_end.x + WIDE_MARGIN_X, 0, TOP_SCREEN_W - 1);
+        rt.clip_y0 = CLAMP(draw_area_start.y + rt.y_shift, 0, TOP_SCREEN_H - 1);
+        rt.clip_y1 = CLAMP(draw_area_end.y + rt.y_shift, 0, TOP_SCREEN_H - 1);
+        rt.is_wide = true;
+    } else {
+        rt.buf = vram;
+        rt.stride = VRAM_W;
+        rt.width = VRAM_W;
+        rt.height = VRAM_H;
+        rt.x_shift = 0;
+        rt.y_shift = 0;
+        rt.clip_x0 = CLAMP(draw_area_start.x, 0, VRAM_W - 1);
+        rt.clip_y0 = CLAMP(draw_area_start.y, 0, VRAM_H - 1);
+        rt.clip_x1 = CLAMP(draw_area_end.x, 0, VRAM_W - 1);
+        rt.clip_y1 = CLAMP(draw_area_end.y, 0, VRAM_H - 1);
+        rt.is_wide = false;
+    }
+    return rt;
+}
 
 static inline int Sign11(int value) {
     value &= 0x7ff;
@@ -110,11 +154,6 @@ static inline uint16_t PsxToRgb565(uint16_t p) {
                       ((p & 0x03E0u) << 1) |
                       ((p & 0x0200u) >> 4) |
                       ((p >> 10) & 0x001Fu));
-}
-
-static inline bool GetCurrentDither(void) {
-    if (dither_mode == PSYZ_DITHER_OFF) return false;
-    return cur_dither;
 }
 
 static inline bool HasTexWindow(void) {
@@ -163,13 +202,13 @@ static inline void WritePixelUnchecked(u16* out, u16 src, bool semi, int abr) {
     *out = (u16)(src | (set_mask_bit ? 0x8000 : 0));
 }
 
-static void WritePixel(int x, int y, u16 src, bool semi, int abr) {
-    if (x < draw_area_start.x || x > draw_area_end.x ||
-        y < draw_area_start.y || y > draw_area_end.y ||
-        (unsigned)x >= VRAM_W || (unsigned)y >= VRAM_H) {
+static void WritePixelRT(const RenderTarget* rt, int x, int y, u16 src, bool semi, int abr) {
+    int dx = x + rt->x_shift;
+    int dy = y + rt->y_shift;
+    if (dx < rt->clip_x0 || dx > rt->clip_x1 || dy < rt->clip_y0 || dy > rt->clip_y1) {
         return;
     }
-    WritePixelUnchecked(&vram[y * VRAM_W + x], src, semi, abr);
+    WritePixelUnchecked(&rt->buf[dy * rt->stride + dx], src, semi, abr);
 }
 
 static inline u16 SampleTexture(int u, int v, u16 tpage, u16 clut) {
@@ -205,13 +244,14 @@ static inline u16 ShadeTexel(u16 texel, int r, int g, int b, bool raw) {
     return (u16)(tr | (tg << 5) | (tb << 10) | (texel & 0x8000));
 }
 
-// Ultra-fast axis-aligned quad renderer (handles 99% of Mega Man X4 POLY_FT4 / POLY_F4).
-// Supports normal, H-flipped, V-flipped, and scaled quads with zero per-pixel divisions.
+// Fast axis-aligned quad renderer (supports True Widescreen fb400 and classic VRAM).
 static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
                               int u0, int v0, int u1, int v1,
                               int r, int g, int b,
                               bool textured, bool raw_texture, bool semi,
                               u16 tpage, u16 clut) {
+    RenderTarget rt = GetRenderTarget();
+
     if (x1 < x0) {
         int t = x0; x0 = x1; x1 = t;
         t = u0; u0 = u1; u1 = t;
@@ -220,21 +260,28 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         int t = y0; y0 = y1; y1 = t;
         t = v0; v0 = v1; v1 = t;
     }
+
+    // In True Widescreen, expand full-screen untextured fades/clears (320px wide) to 400px!
+    if (rt.is_wide && !textured && x0 <= 0 && x1 >= 320) {
+        x0 = -WIDE_MARGIN_X;
+        x1 = 320 + WIDE_MARGIN_X;
+    }
+
     int w = x1 - x0;
     int h = y1 - y0;
     if (w <= 0 || h <= 0) {
         return;
     }
 
-    int clip_x0 = draw_area_start.x > 0 ? draw_area_start.x : 0;
-    int clip_y0 = draw_area_start.y > 0 ? draw_area_start.y : 0;
-    int clip_x1 = draw_area_end.x < VRAM_W - 1 ? draw_area_end.x : VRAM_W - 1;
-    int clip_y1 = draw_area_end.y < VRAM_H - 1 ? draw_area_end.y : VRAM_H - 1;
+    int dx0 = x0 + rt.x_shift;
+    int dy0 = y0 + rt.y_shift;
+    int dx1 = x1 + rt.x_shift;
+    int dy1 = y1 + rt.y_shift;
 
-    int rx0 = x0 < clip_x0 ? clip_x0 : x0;
-    int ry0 = y0 < clip_y0 ? clip_y0 : y0;
-    int rx1 = (x1 - 1) > clip_x1 ? clip_x1 : (x1 - 1);
-    int ry1 = (y1 - 1) > clip_y1 ? clip_y1 : (y1 - 1);
+    int rx0 = dx0 < rt.clip_x0 ? rt.clip_x0 : dx0;
+    int ry0 = dy0 < rt.clip_y0 ? rt.clip_y0 : dy0;
+    int rx1 = (dx1 - 1) > rt.clip_x1 ? rt.clip_x1 : (dx1 - 1);
+    int ry1 = (dy1 - 1) > rt.clip_y1 ? rt.clip_y1 : (dy1 - 1);
     if (rx0 > rx1 || ry0 > ry1) {
         return;
     }
@@ -247,14 +294,14 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         if (!semi && !preserve_masked) {
             u16 out_c = color | mask_or;
             for (int y = ry0; y <= ry1; y++) {
-                u16* row = &vram[y * VRAM_W];
+                u16* row = &rt.buf[y * rt.stride];
                 for (int x = rx0; x <= rx1; x++) {
                     row[x] = out_c;
                 }
             }
         } else {
             for (int y = ry0; y <= ry1; y++) {
-                u16* row = &vram[y * VRAM_W];
+                u16* row = &rt.buf[y * rt.stride];
                 for (int x = rx0; x <= rx1; x++) {
                     WritePixelUnchecked(&row[x], color, semi, abr);
                 }
@@ -269,7 +316,6 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     int du_dx_fp = (du << 16) / w;
     int dv_dy_fp = (dv << 16) / h;
 
-    // 1:1 unflipped fast path (positive UV step only; flipped/scaled use exact fixed-point below)
     bool unscaled_x = (du == w);
     bool unscaled_y = (dv == h);
 
@@ -282,11 +328,10 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
 
     // Super-fast path: 1:1 unflipped opaque neutral-shaded 4bpp / 8bpp / 15bpp
     if (unscaled_x && unscaled_y && neutral_shade && !semi && !preserve_masked && no_twin) {
-        int start_u = u0 + (rx0 - x0);
-        int start_v = v0 + (ry0 - y0);
+        int start_u = u0 + (rx0 - dx0);
+        int start_v = v0 + (ry0 - dy0);
 
         if (depth == 0) {
-            // 4bpp paletted (most sprites & BG tiles in MMX4)
             u16 pal[16];
             for (int i = 0; i < 16; i++) {
                 pal[i] = clut_row[(clut_x + i) & 1023];
@@ -294,7 +339,7 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
             int tv = start_v;
             for (int y = ry0; y <= ry1; y++, tv++) {
                 const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
-                u16* out_row = &vram[y * VRAM_W];
+                u16* out_row = &rt.buf[y * rt.stride];
                 int tu = start_u;
                 for (int x = rx0; x <= rx1; x++, tu++) {
                     int u8b = tu & 0xff;
@@ -308,11 +353,10 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
             return;
         }
         if (depth == 1) {
-            // 8bpp paletted
             int tv = start_v;
             for (int y = ry0; y <= ry1; y++, tv++) {
                 const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
-                u16* out_row = &vram[y * VRAM_W];
+                u16* out_row = &rt.buf[y * rt.stride];
                 int tu = start_u;
                 for (int x = rx0; x <= rx1; x++, tu++) {
                     int u8b = tu & 0xff;
@@ -326,11 +370,10 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
             }
             return;
         }
-        // 15bpp direct
         int tv = start_v;
         for (int y = ry0; y <= ry1; y++, tv++) {
             const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
-            u16* out_row = &vram[y * VRAM_W];
+            u16* out_row = &rt.buf[y * rt.stride];
             int tu = start_u;
             for (int x = rx0; x <= rx1; x++, tu++) {
                 u16 texel = tex_row[(tx + (tu & 0xff)) & 1023];
@@ -343,10 +386,9 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     }
 
     // General axis-aligned quad path (handles flipping, scaling, shading, semi-transparency, tex window).
-    int v_fp = (v0 << 16) + (ry0 - y0) * dv_dy_fp;
-    int u_start_fp = (u0 << 16) + (rx0 - x0) * du_dx_fp;
+    int v_fp = (v0 << 16) + (ry0 - dy0) * dv_dy_fp;
+    int u_start_fp = (u0 << 16) + (rx0 - dx0) * du_dx_fp;
 
-    // Pre-shade 4bpp palette once per quad when depth == 0!
     u16 shaded_pal[16];
     if (depth == 0) {
         for (int i = 0; i < 16; i++) {
@@ -358,7 +400,7 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     for (int y = ry0; y <= ry1; y++, v_fp += dv_dy_fp) {
         int tv = (((v_fp >> 16) & twin_and_y) | twin_or_y) & 0xff;
         const u16* tex_row = &vram[((ty_base + tv) & 511) * VRAM_W];
-        u16* out_row = &vram[y * VRAM_W];
+        u16* out_row = &rt.buf[y * rt.stride];
         int u_fp = u_start_fp;
 
         if (depth == 0) {
@@ -404,11 +446,14 @@ static inline bool IsTopLeft(const SwVertex* a, const SwVertex* b) {
     return dy < 0 || (dy == 0 && dx > 0);
 }
 
-// Fast zero-division-per-pixel triangle rasterizer using 32-bit edge stepping
-// and 16.16 fixed-point linear attribute gradients (computed once via VFPv2 float).
 static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
                            bool raw_texture, bool semi, bool gouraud, u16 tpage,
                            u16 clut) {
+    RenderTarget rt = GetRenderTarget();
+    a.x += rt.x_shift; a.y += rt.y_shift;
+    b.x += rt.x_shift; b.y += rt.y_shift;
+    c.x += rt.x_shift; c.y += rt.y_shift;
+
     int32_t area = (int32_t)(b.x - a.x) * (c.y - a.y) -
                    (int32_t)(b.y - a.y) * (c.x - a.x);
     if (!area) {
@@ -421,19 +466,14 @@ static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
         area = -area;
     }
 
-    int clip_x0 = draw_area_start.x > 0 ? draw_area_start.x : 0;
-    int clip_y0 = draw_area_start.y > 0 ? draw_area_start.y : 0;
-    int clip_x1 = draw_area_end.x < VRAM_W - 1 ? draw_area_end.x : VRAM_W - 1;
-    int clip_y1 = draw_area_end.y < VRAM_H - 1 ? draw_area_end.y : VRAM_H - 1;
-
     int min_x = Min3(a.x, b.x, c.x);
     int max_x = Max3(a.x, b.x, c.x);
     int min_y = Min3(a.y, b.y, c.y);
     int max_y = Max3(a.y, b.y, c.y);
-    if (min_x < clip_x0) min_x = clip_x0;
-    if (max_x > clip_x1) max_x = clip_x1;
-    if (min_y < clip_y0) min_y = clip_y0;
-    if (max_y > clip_y1) max_y = clip_y1;
+    if (min_x < rt.clip_x0) min_x = rt.clip_x0;
+    if (max_x > rt.clip_x1) max_x = rt.clip_x1;
+    if (min_y < rt.clip_y0) min_y = rt.clip_y0;
+    if (max_y > rt.clip_y1) max_y = rt.clip_y1;
     if (min_x > max_x || min_y > max_y) {
         return;
     }
@@ -454,7 +494,6 @@ static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
     int32_t row_wb = Edge32(&c, &a, min_x, min_y);
     int32_t row_wc = Edge32(&a, &b, min_x, min_y);
 
-    // Precompute linear 16.16 attribute gradients once per triangle using VFPv2 float.
     float inv_area_fp = 65536.0f / (float)area;
 
     int32_t dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
@@ -496,7 +535,7 @@ static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
         int32_t r_fp = row_r;
         int32_t g_fp = row_g;
         int32_t b_fp = row_b;
-        u16* row_out = &vram[y * VRAM_W];
+        u16* row_out = &rt.buf[y * rt.stride];
 
         for (int x = min_x; x <= max_x; x++) {
             if ((wa + bias_a) <= 0 && (wb + bias_b) <= 0 && (wc + bias_c) <= 0) {
@@ -552,11 +591,12 @@ static inline SwVertex VertexXY(u32 word, u32 color) {
 }
 
 static void DrawLine(SwVertex a, SwVertex b, bool semi, u16 tpage) {
+    RenderTarget rt = GetRenderTarget();
     int dx = abs(b.x - a.x);
     int dy = abs(b.y - a.y);
     int abr = (tpage >> 5) & 3;
     if (!dx && !dy) {
-        WritePixel(a.x, a.y, PackColor(a.r >> 3, a.g >> 3, a.b >> 3, false), semi, abr);
+        WritePixelRT(&rt, a.x, a.y, PackColor(a.r >> 3, a.g >> 3, a.b >> 3, false), semi, abr);
         return;
     }
     int steps = dx > dy ? dx : dy;
@@ -571,9 +611,9 @@ static void DrawLine(SwVertex a, SwVertex b, bool semi, u16 tpage) {
     int32_t dg_fp = ((b.g - a.g) << 16) / steps;
     int32_t db_fp = ((b.b - a.b) << 16) / steps;
     for (int i = 0; i <= steps; i++) {
-        WritePixel(x_fp >> 16, y_fp >> 16,
-                   PackColor(r_fp >> 19, g_fp >> 19, b_fp >> 19, false),
-                   semi, abr);
+        WritePixelRT(&rt, x_fp >> 16, y_fp >> 16,
+                     PackColor(r_fp >> 19, g_fp >> 19, b_fp >> 19, false),
+                     semi, abr);
         x_fp += dx_fp; y_fp += dy_fp;
         r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
     }
@@ -604,7 +644,6 @@ void mmx4_3ds_queue_button_glyph(int button_index, int x, int y, int locked) {
     }
 }
 
-// 5x7 crisp bitmap font for characters: Y, X, B, A, L, R, Z
 static const uint8_t glyph_font_5x7[7][7] = {
     {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, // 0: Y
     {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // 1: X
@@ -615,17 +654,18 @@ static const uint8_t glyph_font_5x7[7][7] = {
     {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, // 6: Z
 };
 
-static void DrawGlyphChar(int vx0, int vy0, int ch, u16 color) {
+static void DrawGlyphCharToBuf(u16* buf, int stride, int max_w, int max_h,
+                               int vx0, int vy0, int ch, u16 color) {
     const uint8_t* rows = glyph_font_5x7[ch];
     for (int r = 0; r < 7; r++) {
         int vy = vy0 + r;
-        if ((unsigned)vy >= VRAM_H) continue;
-        u16* out = &vram[vy * VRAM_W];
+        if ((unsigned)vy >= (unsigned)max_h) continue;
+        u16* out = &buf[vy * stride];
         uint8_t bits = rows[r];
         for (int c = 0; c < 5; c++) {
             if (bits & (1u << (4 - c))) {
                 int vx = vx0 + c;
-                if ((unsigned)vx < VRAM_W) {
+                if ((unsigned)vx < (unsigned)max_w) {
                     out[vx] = color;
                 }
             }
@@ -633,15 +673,15 @@ static void DrawGlyphChar(int vx0, int vy0, int ch, u16 color) {
     }
 }
 
-static void RenderQueued3dsGlyphs(int disp_x, int disp_y) {
+static void RenderQueued3dsGlyphsToBuf(u16* buf, int stride, int max_w, int max_h,
+                                       int origin_x, int origin_y) {
     if (g_3ds_glyph_count == 0) {
         return;
     }
-    // New 3DS button colors (RGB555): Y=green, X=blue, B=yellow, A=red, L/R=silver, ZL/ZR=slate
     static const u16 btn_fill[8] = {
         (4  | (24 << 5) | (8  << 10)), // 0: Y (Green)
         (6  | (14 << 5) | (30 << 10)), // 1: X (Blue)
-        (28 << 0) | (24 << 5) | (4 << 10), // 2: B (Yellow)
+        (28 | (24 << 5) | (4  << 10)), // 2: B (Yellow)
         (29 | (6  << 5) | (6  << 10)), // 3: A (Red)
         (16 | (18 << 5) | (22 << 10)), // 4: L (Silver)
         (10 | (12 << 5) | (16 << 10)), // 5: ZL (Slate)
@@ -655,43 +695,39 @@ static void RenderQueued3dsGlyphs(int disp_x, int disp_y) {
 
     for (int i = 0; i < g_3ds_glyph_count; i++) {
         ButtonGlyph3ds g = g_3ds_glyphs[i];
-        bool is_two_char = (g.button == 5 || g.button == 7); // ZL / ZR
+        bool is_two_char = (g.button == 5 || g.button == 7);
         bool is_shoulder = (g.button >= 4);
         int w = is_two_char ? 19 : (is_shoulder ? 15 : 13);
         int h = 11;
-        int x0 = disp_x + g.x - (w / 2);
-        int y0 = disp_y + g.y - 5;
+        int x0 = origin_x + g.x - (w / 2);
+        int y0 = origin_y + g.y - 5;
         u16 fill = g.locked ? locked_fill : btn_fill[g.button];
         u16 fg = (!g.locked && g.button == 2) ? text_dark : text_col;
 
-        // Draw rounded pill badge
         for (int py = 0; py < h; py++) {
             int vy = y0 + py;
-            if ((unsigned)vy >= VRAM_H) continue;
-            u16* row = &vram[vy * VRAM_W];
+            if ((unsigned)vy >= (unsigned)max_h) continue;
+            u16* row = &buf[vy * stride];
             int inset = (py == 0 || py == h - 1) ? 2 : ((py == 1 || py == h - 2) ? 1 : 0);
             for (int px = inset; px < w - inset; px++) {
                 int vx = x0 + px;
-                if ((unsigned)vx >= VRAM_W) continue;
+                if ((unsigned)vx >= (unsigned)max_w) continue;
                 bool is_edge = (py == 0 || py == h - 1 || px == inset || px == w - inset - 1);
                 row[vx] = is_edge ? border_col : fill;
             }
         }
 
-        // Draw centered label text
         if (is_two_char) {
-            DrawGlyphChar(x0 + 4, y0 + 2, 6, fg); // Z
-            DrawGlyphChar(x0 + 10, y0 + 2, g.button == 5 ? 4 : 5, fg); // L or R
+            DrawGlyphCharToBuf(buf, stride, max_w, max_h, x0 + 4, y0 + 2, 6, fg);
+            DrawGlyphCharToBuf(buf, stride, max_w, max_h, x0 + 10, y0 + 2, g.button == 5 ? 4 : 5, fg);
         } else {
             static const int ch_map[8] = {0, 1, 2, 3, 4, 4, 5, 5};
-            DrawGlyphChar(x0 + (w - 5) / 2, y0 + 2, ch_map[g.button], fg);
+            DrawGlyphCharToBuf(buf, stride, max_w, max_h, x0 + (w - 5) / 2, y0 + 2, ch_map[g.button], fg);
         }
     }
     g_3ds_glyph_count = 0;
 }
 
-// Cache-friendly tiled transpose to the 3DS 400x240 RGB565 top framebuffer.
-// 3DS framebuffer is rotated 90 deg CCW: pixel (dx, dy) -> fb[dx * 240 + (239 - dy)].
 static void PresentTopScreen(void) {
     uint16_t* fb = ctr_hal_get_top_fb();
     if (!fb) {
@@ -705,26 +741,42 @@ static void PresentTopScreen(void) {
         return;
     }
 
-    int sx = display_area.x;
-    int sy = display_area.y;
-    RenderQueued3dsGlyphs(sx, sy);
-    int sw = display_size.x > 0 ? display_size.x : 320;
-    int sh = display_size.y > 0 ? display_size.y : 240;
-
     Mmx43dsDisplayMode mode = mmx4_3ds_display_mode;
     if (mode != last_presented_mode) {
         memset(fb, 0, TOP_SCREEN_W * TOP_SCREEN_H * sizeof(uint16_t));
         last_presented_mode = mode;
     }
 
+    if (mode == MMX4_3DS_DISPLAY_TRUE_WIDESCREEN) {
+        int disp_buf = (display_area.y >= 240) ? 1 : 0;
+        u16* src_fb = fb400[disp_buf];
+        RenderQueued3dsGlyphsToBuf(src_fb, TOP_SCREEN_W, TOP_SCREEN_W, TOP_SCREEN_H, WIDE_MARGIN_X, 0);
+
+        // Native 1:1 400x240 -> 3DS Top Screen (zero stretching, row-major read -> column-major write)
+        for (int y = 0; y < TOP_SCREEN_H; y++) {
+            const u16* src = &src_fb[y * TOP_SCREEN_W];
+            uint16_t* dst = fb + (TOP_SCREEN_H - 1 - y);
+            for (int x = 0; x < TOP_SCREEN_W; x++) {
+                *dst = PsxToRgb565(src[x]);
+                dst += TOP_SCREEN_H;
+            }
+        }
+        ctr_hal_present_frame();
+        return;
+    }
+
+    int sx = display_area.x;
+    int sy = display_area.y;
+    RenderQueued3dsGlyphsToBuf(vram, VRAM_W, VRAM_W, VRAM_H, sx, sy);
+
+    int sw = display_size.x > 0 ? display_size.x : 320;
+    int sh = display_size.y > 0 ? display_size.y : 240;
+
     if (mode == MMX4_3DS_DISPLAY_STRETCH_FULL && sw == 320 && sh == 240 &&
         sx >= 0 && sy >= 0 && sx + 320 <= VRAM_W && sy + 240 <= VRAM_H) {
-        // Ultra-fast 320x240 -> 400x240 widescreen (exact 4->5 horizontal stretch).
-        // Process 8 rows at a time so each VRAM cache line is read sequentially!
         for (int y = 0; y < 240; y++) {
             const u16* src = &vram[(sy + y) * VRAM_W + sx];
-            int row_offset = 239 - y;
-            uint16_t* dst = fb + row_offset;
+            uint16_t* dst = fb + (239 - y);
             for (int bx = 0; bx < 80; bx++) {
                 uint16_t c0 = PsxToRgb565(src[0]);
                 uint16_t c1 = PsxToRgb565(src[1]);
@@ -748,7 +800,6 @@ static void PresentTopScreen(void) {
             memset(fb + (x_off + sw) * TOP_SCREEN_H, 0,
                    (size_t)(TOP_SCREEN_W - (x_off + sw)) * TOP_SCREEN_H * sizeof(uint16_t));
         }
-        // Row-major VRAM read -> column-major 3DS FB write (sequential VRAM reads!)
         for (int y = 0; y < sh; y++) {
             const u16* src = &vram[(sy + y) * VRAM_W + sx];
             uint16_t* dst = fb + x_off * TOP_SCREEN_H + (TOP_SCREEN_H - 1 - (y_off + y));
@@ -758,7 +809,6 @@ static void PresentTopScreen(void) {
             }
         }
     } else {
-        // Generic fallback for unusual PS1 resolutions (256x240, 512x240, 640x480, etc.)
         int x_map[TOP_SCREEN_W];
         for (int x = 0; x < TOP_SCREEN_W; x++) {
             x_map[x] = sx + (x * sw) / TOP_SCREEN_W;
@@ -799,6 +849,7 @@ bool InitPlatform(void) {
 
 void ResetPlatform(void) {
     memset(vram, 0, sizeof(vram));
+    memset(fb400, 0, sizeof(fb400));
     cur_tpage = 0;
 }
 
@@ -818,17 +869,17 @@ int Psyz_VideoVSync(int mode) {
 
     if (mode == 0) {
         PresentTopScreen();
+        mmx4_3ds_hud_tick();
         if (vsync_mode != PSYZ_VSYNC_LIMITLESS && vsync_mode != PSYZ_VSYNC_OFF) {
             ctr_hal_wait_vblank();
         }
         total_frames++;
         fps_frame_count++;
         uint64_t dt = now - fps_window_start_ms;
-        if (dt >= 1000) {
+        if (dt >= 500) {
             mmx4_3ds_current_fps = (float)fps_frame_count * 1000.0f / (float)dt;
             fps_frame_count = 0;
             fps_window_start_ms = now;
-            mmx4_3ds_hud_update_fps();
         }
     }
 
@@ -1001,6 +1052,29 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     int y0 = CLAMP(rect->y, 0, VRAM_H);
     int x1 = CLAMP(rect->x + rect->w, 0, VRAM_W);
     int y1 = CLAMP(rect->y + rect->h, 0, VRAM_H);
+
+    // Mirror framebuffer clears into fb400 (expanding full-width clears to 400px).
+    if (rect->x < 320 && rect->w > 0) {
+        for (int b_idx = 0; b_idx < 2; b_idx++) {
+            int by_start = b_idx * 240;
+            int fy0 = CLAMP(y0 - by_start, 0, TOP_SCREEN_H);
+            int fy1 = CLAMP(y1 - by_start, 0, TOP_SCREEN_H);
+            if (fy0 >= fy1) continue;
+            int fx0 = (rect->x <= 0 && rect->w >= 320) ? 0 : CLAMP(x0 + WIDE_MARGIN_X, 0, TOP_SCREEN_W);
+            int fx1 = (rect->x <= 0 && rect->w >= 320) ? TOP_SCREEN_W : CLAMP(x1 + WIDE_MARGIN_X, 0, TOP_SCREEN_W);
+            for (int y = fy0; y < fy1; y++) {
+                u16* row = &fb400[b_idx][y * TOP_SCREEN_W];
+                if (color == 0) {
+                    memset(&row[fx0], 0, (size_t)(fx1 - fx0) * sizeof(u16));
+                } else {
+                    for (int x = fx0; x < fx1; x++) {
+                        row[x] = color;
+                    }
+                }
+            }
+        }
+    }
+
     if (!preserve_masked) {
         if (color == 0) {
             for (int y = y0; y < y1; y++) {
@@ -1034,14 +1108,32 @@ void Draw_LoadImage(RECT* rect, u_long* data) {
             memcpy(&vram[(rect->y + y) * VRAM_W + rect->x],
                    &src[y * rect->w], (size_t)rect->w * sizeof(u16));
         }
-        return;
+    } else {
+        for (int y = 0; y < rect->h; y++) {
+            for (int x = 0; x < rect->w; x++) {
+                int vx = rect->x + x;
+                int vy = rect->y + y;
+                if ((unsigned)vx < VRAM_W && (unsigned)vy < VRAM_H) {
+                    vram[vy * VRAM_W + vx] = src[y * rect->w + x];
+                }
+            }
+        }
     }
-    for (int y = 0; y < rect->h; y++) {
-        for (int x = 0; x < rect->w; x++) {
-            int vx = rect->x + x;
-            int vy = rect->y + y;
-            if ((unsigned)vx < VRAM_W && (unsigned)vy < VRAM_H) {
-                vram[vy * VRAM_W + vx] = src[y * rect->w + x];
+
+    // Mirror direct framebuffer uploads (logos, title screens, cutscenes) centered into fb400.
+    if (rect->x >= 0 && rect->x < 320 && rect->w > 0 && rect->h > 0) {
+        for (int b_idx = 0; b_idx < 2; b_idx++) {
+            int by_start = b_idx * 240;
+            for (int y = 0; y < rect->h; y++) {
+                int fy = (rect->y + y) - by_start;
+                if ((unsigned)fy >= TOP_SCREEN_H) continue;
+                int fx = rect->x + WIDE_MARGIN_X;
+                int copy_w = rect->w;
+                if (fx + copy_w > TOP_SCREEN_W) copy_w = TOP_SCREEN_W - fx;
+                if (copy_w > 0) {
+                    memcpy(&fb400[b_idx][fy * TOP_SCREEN_W + fx],
+                           &src[y * rect->w], (size_t)copy_w * sizeof(u16));
+                }
             }
         }
     }
@@ -1137,7 +1229,6 @@ int Draw_PushPrim(u_long* words, int max_len) {
             }
         }
 
-        // Fast path: axis-aligned non-gouraud quad (covers ~99% of MMX4 sprites & BG tiles!)
         if (count == 4 && !gouraud &&
             v[0].y == v[1].y && v[2].y == v[3].y &&
             v[0].x == v[2].x && v[1].x == v[3].x &&

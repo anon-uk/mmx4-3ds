@@ -298,7 +298,7 @@ void func_80025DA0(s32 texture_depth, s32 blend_mode)
     DR_TPAGE* page;
     for (buffer = 0; buffer < 2; buffer++) {
         setTile(&D_8013B7B0[buffer]);
-        for (i = 0; i < 0x400; i++) {
+        for (i = 0; i < COUNT(D_8015D9D0[0].sprites); i++) {
             setSprt16(&D_8015D9D0[buffer].sprites[i]);
             setShadeTex(&D_8015D9D0[buffer].sprites[i], 1);
         }
@@ -551,6 +551,10 @@ void func_80026894(s32 layer)
 }
 #endif
 
+#ifdef __3DS__
+extern int mmx4_3ds_is_true_widescreen(void);
+#endif
+
 void func_80026AA0(s32 layer)
 {
     SPRT_16* sprite;
@@ -579,10 +583,6 @@ void func_80026AA0(s32 layer)
     buffer = SP_DRAW_BUFFER;
     x = background_objects[layer].x_pos.i.hi;
     y = background_objects[layer].y_pos.i.hi;
-    start_tile_x = (x / 16) & 31;
-    start_x = -(x & 15);
-    tile_y = (y / 16) & 31;
-    sprite_y = -(y & 15);
 
 #ifdef MMX4_PC
     if (mmx4_pc_hide_background) {
@@ -590,6 +590,80 @@ void func_80026AA0(s32 layer)
     }
     heat = mmx4_pc_saturn_heat && heat_draw_layer(layer);
 #endif
+
+#ifdef __3DS__
+    if (mmx4_3ds_is_true_widescreen()) {
+        s32 x_wide = x - 40;
+        s32 start_world_tx = x_wide >> 4;
+        s32 start_world_ty = y >> 4;
+        start_x = (s16)(-40 - (x_wide & 15));
+        sprite_y = (s16)(-(y & 15));
+
+        for (row = 0; row < 16; row++) {
+            s32 wty = start_world_ty + (s32)row;
+            s32 by = wty >> 4;
+            s32 iy = wty & 15;
+            sprite_x = start_x;
+            for (column = 0; column < 26; column++) {
+                s32 wtx = start_world_tx + (s32)column;
+                entry = 0;
+                if (wtx >= 0 && wty >= 0) {
+                    s32 bx = wtx >> 4;
+                    s32 ix = wtx & 15;
+                    if (bx < (s32)layout_width) {
+                        u8 block = mmx4_pc_read_bg_tilemap(
+                            SP_BG_TILEMAP,
+                            layer * layout_size + layout_width * by + bx);
+                        if (block != 0) {
+                            entry = (SP_BG_TILE_PIXELS + block * 256 + iy * 16)[ix];
+                        }
+                    }
+                }
+                if (entry != 0) {
+                    if (SP_BG_SPRITE_COUNT >= 1500) {
+                        SP_BG_PRIM_CURSOR = sprite;
+                        return;
+                    }
+                    SP_BG_SPRITE_COUNT++;
+                    attributes = SP_BG_TILE_ATTRS[entry & 0x3FFF];
+                    sprite->clut = ((attributes & 0xF000) >> 6) + 0x7900;
+                    sprite->clut |= (attributes & 0xF00) >> 8;
+                    if (entry & 0x4000) {
+                        sprite->code |= 2;
+                    } else {
+                        sprite->code &= 0xFD;
+                    }
+                    sprite->x0 = sprite_x;
+                    sprite->y0 = sprite_y;
+                    tile_v = (attributes & 0xF00000) >> 16;
+                    tile_u = (attributes & 0xF0000) >> 12;
+                    sprite->u0 = tile_u;
+                    sprite->v0 = tile_v;
+                    bucket = (attributes & 0xFF000000) >> 24;
+                    list_layer = (entry & 0x8000) ? layer + 3 : layer;
+                    if (!heat) {
+                        if (background_tails[buffer][list_layer][bucket] == NULL) {
+                            background_heads[buffer][list_layer][bucket] = (P_TAG*)sprite;
+                        } else {
+                            setaddr(background_tails[buffer][list_layer][bucket], sprite);
+                        }
+                        background_tails[buffer][list_layer][bucket] = (P_TAG*)sprite;
+                    }
+                    sprite++;
+                }
+                sprite_x += 16;
+            }
+            sprite_y += 16;
+        }
+        SP_BG_PRIM_CURSOR = sprite;
+        return;
+    }
+#endif
+
+    start_tile_x = (x / 16) & 31;
+    start_x = -(x & 15);
+    tile_y = (y / 16) & 31;
+    sprite_y = -(y & 15);
 
     for (row = 0; row < 16; row++) {
         sprite_x = start_x;
