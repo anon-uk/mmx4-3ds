@@ -27,7 +27,7 @@ extern void func_80012024(void);
 
 // Shared 3DS platform state.
 volatile bool mmx4_3ds_exit_requested = false;
-volatile Mmx43dsDisplayMode mmx4_3ds_display_mode = MMX4_3DS_DISPLAY_PIXEL_PERFECT;
+volatile Mmx43dsDisplayMode mmx4_3ds_display_mode = MMX4_3DS_DISPLAY_STRETCH_FULL;
 volatile bool mmx4_3ds_bottom_hud_visible = true;
 volatile float mmx4_3ds_current_fps = 0.0f;
 volatile bool mmx4_3ds_audio_active = false;
@@ -68,20 +68,25 @@ void mmx4_3ds_hud_update(void) {
     ctr_hal_console_printf("========================================\n\n");
     ctr_hal_console_printf("Status : %s\n", g_status_msg);
     ctr_hal_console_printf("Disc   : %s\n", g_disc_path);
-    ctr_hal_console_printf("FPS    : %.1f\n", (double)mmx4_3ds_current_fps);
+    ctr_hal_console_printf("FPS    : %-6.1f\n", (double)mmx4_3ds_current_fps);
     ctr_hal_console_printf("Audio  : %s\n",
         mmx4_3ds_audio_active ? "NDSP 44.1kHz Stereo" : "Silent (no dspfirm.cdc)");
     ctr_hal_console_printf("Screen : %s\n\n",
         mmx4_3ds_display_mode == MMX4_3DS_DISPLAY_PIXEL_PERFECT
             ? "1:1 Pixel Perfect (320x240)"
-            : "Full Top Screen (400x240)");
+            : "Widescreen Full (400x240)");
     ctr_hal_console_printf("Controls:\n");
     ctr_hal_console_printf("  D-Pad / C-Pad : Move\n");
     ctr_hal_console_printf("  B / Y         : Jump / Attack\n");
     ctr_hal_console_printf("  A / X         : Dash / Special\n");
     ctr_hal_console_printf("  L / R         : Weapon Switch\n");
-    ctr_hal_console_printf("  SELECT + R    : Toggle Screen Size\n");
+    ctr_hal_console_printf("  Touch / SEL+R : Toggle Widescreen\n");
     ctr_hal_console_printf("  SELECT + START: Exit\n");
+}
+
+void mmx4_3ds_hud_update_fps(void) {
+    // Update only the FPS number in-place (row 8, col 10) without clearing the console.
+    ctr_hal_console_printf("\x1b[8;10H%-6.1f", (double)mmx4_3ds_current_fps);
 }
 
 void mmx4_3ds_shutdown(void) {

@@ -150,4 +150,4 @@ target_include_directories(psyz
     PUBLIC  "${PSYZ_ROOT}/include"
     PRIVATE "${PSYZ_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/3ds"
 )
-target_compile_options(psyz PRIVATE -fno-strict-aliasing)
+target_compile_options(psyz PRIVATE -O3 -fomit-frame-pointer -fno-strict-aliasing)

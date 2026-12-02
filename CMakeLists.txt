@@ -86,6 +86,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 if(NINTENDO_3DS)
     target_compile_options(mmx4_game PUBLIC
+        -O3
         -Wno-error=int-conversion
         -Wno-error=incompatible-pointer-types)
 endif()

@@ -8,7 +8,7 @@
 
 #define AUDIO_SAMPLE_RATE 44100.0f
 #define AUDIO_CHANNELS 2
-#define AUDIO_BUF_FRAMES 1024
+#define AUDIO_BUF_FRAMES 1536
 #define AUDIO_NUM_BUFS 3
 #define AUDIO_BUF_BYTES (AUDIO_BUF_FRAMES * AUDIO_CHANNELS * sizeof(int16_t))
 
@@ -171,14 +171,16 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
     g_audio_fill_cb = fill_cb;
     g_audio_stop = false;
 
-    // Prefer running the SPU mixer on Core 1 (sys core if available) or Core 0.
+    // Prefer dedicated Core 2 on New 3DS, then Core 1 (30% cap), then Core 0.
     int32_t prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     int32_t audio_prio = prio > 0x18 ? prio - 1 : 0x18;
 
-    // Enable Core 1 thread creation if the app has access (30% CPU cap).
     APT_SetAppCpuTimeLimit(30);
-    g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, 1, false);
+    g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, 2, false);
+    if (!g_audio_thread) {
+        g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, 1, false);
+    }
     if (!g_audio_thread) {
         g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, -2, false);
     }

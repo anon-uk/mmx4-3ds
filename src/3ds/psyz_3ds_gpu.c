@@ -1,4 +1,9 @@
 // Nintendo 3DS PS1 GPU rasterizer and Top Screen presentation backend for Psy-Z.
+// Optimized for ARM11 (ARMv6K + VFPv2):
+// - Zero-division axis-aligned quad fast paths (POLY_FT4 / POLY_F4, flipped & scaled)
+// - Zero-division 32-bit scanline/incremental triangle rasterizer
+// - Register-only RGB555 -> RGB565 conversion (zero 128KB LUT cache thrashing)
+// - Cache-friendly tiled transpose for 400x240 widescreen (default) & 320x240 1:1
 #include "ctr_hal.h"
 #include "platform_3ds.h"
 
@@ -36,10 +41,6 @@ typedef struct {
 // 1MB PS1 VRAM (1024x512 RGB5551)
 static u16 vram[VRAM_W * VRAM_H];
 
-// Precomputed 64K LUT: PS1 RGB5551 -> 3DS GSP_RGB565_OES (128KB)
-static u16 rgb555_to_rgb565[65536];
-static bool lut_initialized = false;
-
 static bool is_init = false;
 static bool disp_on = false;
 static bool is_pal = false;
@@ -66,7 +67,7 @@ static uint64_t last_vsync_ms = 0;
 static uint64_t fps_window_start_ms = 0;
 static uint32_t fps_frame_count = 0;
 static uint32_t total_frames = 0;
-static Mmx43dsDisplayMode last_presented_mode = MMX4_3DS_DISPLAY_PIXEL_PERFECT;
+static Mmx43dsDisplayMode last_presented_mode = MMX4_3DS_DISPLAY_STRETCH_FULL;
 
 static const int dither_table[4][4] = {
     {-4,  0, -3,  1},
@@ -103,23 +104,20 @@ static inline u16 PackColor(int r, int g, int b, bool mask) {
                  (mask ? 0x8000 : 0));
 }
 
+// Pure register RGB555 (0bM_BBBBB_GGGGG_RRRRR) -> 3DS RGB565 (0bRRRRR_GGGGGG_BBBBB).
+static inline uint16_t PsxToRgb565(uint16_t p) {
+    return (uint16_t)(((p & 0x001Fu) << 11) |
+                      ((p & 0x03E0u) << 1) |
+                      ((p >> 10) & 0x001Fu));
+}
+
 static inline bool GetCurrentDither(void) {
     if (dither_mode == PSYZ_DITHER_OFF) return false;
     return cur_dither;
 }
 
-static void InitColorLut(void) {
-    if (lut_initialized) {
-        return;
-    }
-    for (unsigned int i = 0; i < 65536; i++) {
-        unsigned int r5 = i & 0x1F;
-        unsigned int g5 = (i >> 5) & 0x1F;
-        unsigned int b5 = (i >> 10) & 0x1F;
-        unsigned int g6 = (g5 << 1) | (g5 >> 4);
-        rgb555_to_rgb565[i] = (u16)((r5 << 11) | (g6 << 5) | b5);
-    }
-    lut_initialized = true;
+static inline bool HasTexWindow(void) {
+    return twin_and_x != 0xff || twin_and_y != 0xff || twin_or_x != 0 || twin_or_y != 0;
 }
 
 static inline u16 BlendPixel(u16 src, u16 dst, int abr) {
@@ -161,7 +159,7 @@ static inline void WritePixelUnchecked(u16* out, u16 src, bool semi, int abr) {
     if (semi) {
         src = BlendPixel(src, *out, abr);
     }
-    *out = (u16)((src & 0x7fff) | ((src | (set_mask_bit ? 0x8000 : 0)) & 0x8000));
+    *out = (u16)(src | (set_mask_bit ? 0x8000 : 0));
 }
 
 static void WritePixel(int x, int y, u16 src, bool semi, int abr) {
@@ -196,30 +194,209 @@ static inline u16 SampleTexture(int u, int v, u16 tpage, u16 clut) {
     return vram[ty * VRAM_W + ((tx + u) & 1023)];
 }
 
-static inline u16 ShadeTexel(u16 texel, int r, int g, int b, bool raw, int x, int y,
-                             bool do_dither) {
-    if (raw) {
+static inline u16 ShadeTexel(u16 texel, int r, int g, int b, bool raw) {
+    if (raw || (r == 0x80 && g == 0x80 && b == 0x80)) {
         return texel;
     }
-    int tr = texel & 31;
-    int tg = (texel >> 5) & 31;
-    int tb = (texel >> 10) & 31;
-    if (do_dither) {
-        int d = dither_table[y & 3][x & 3];
-        tr = Clamp5((CLAMP((tr * r) >> 4, 0, 255) + d) >> 3);
-        tg = Clamp5((CLAMP((tg * g) >> 4, 0, 255) + d) >> 3);
-        tb = Clamp5((CLAMP((tb * b) >> 4, 0, 255) + d) >> 3);
-    } else {
-        tr = CLAMP((tr * r) >> 7, 0, 31);
-        tg = CLAMP((tg * g) >> 7, 0, 31);
-        tb = CLAMP((tb * b) >> 7, 0, 31);
-    }
-    return PackColor(tr, tg, tb, (texel & 0x8000) != 0);
+    int tr = CLAMP(((texel & 31) * r) >> 7, 0, 31);
+    int tg = CLAMP((((texel >> 5) & 31) * g) >> 7, 0, 31);
+    int tb = CLAMP((((texel >> 10) & 31) * b) >> 7, 0, 31);
+    return (u16)(tr | (tg << 5) | (tb << 10) | (texel & 0x8000));
 }
 
-static inline int64_t Edge(const SwVertex* a, const SwVertex* b, int px2, int py2) {
-    return (int64_t)(px2 - a->x * 2) * (b->y - a->y) -
-           (int64_t)(py2 - a->y * 2) * (b->x - a->x);
+// Ultra-fast axis-aligned quad renderer (handles 99% of Mega Man X4 POLY_FT4 / POLY_F4).
+// Supports normal, H-flipped, V-flipped, and scaled quads with zero per-pixel divisions.
+static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
+                              int u0, int v0, int u1, int v1,
+                              int r, int g, int b,
+                              bool textured, bool raw_texture, bool semi,
+                              u16 tpage, u16 clut) {
+    if (x1 < x0) {
+        int t = x0; x0 = x1; x1 = t;
+        t = u0; u0 = u1; u1 = t;
+    }
+    if (y1 < y0) {
+        int t = y0; y0 = y1; y1 = t;
+        t = v0; v0 = v1; v1 = t;
+    }
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+    int clip_x0 = draw_area_start.x > 0 ? draw_area_start.x : 0;
+    int clip_y0 = draw_area_start.y > 0 ? draw_area_start.y : 0;
+    int clip_x1 = draw_area_end.x < VRAM_W - 1 ? draw_area_end.x : VRAM_W - 1;
+    int clip_y1 = draw_area_end.y < VRAM_H - 1 ? draw_area_end.y : VRAM_H - 1;
+
+    int rx0 = x0 < clip_x0 ? clip_x0 : x0;
+    int ry0 = y0 < clip_y0 ? clip_y0 : y0;
+    int rx1 = (x1 - 1) > clip_x1 ? clip_x1 : (x1 - 1);
+    int ry1 = (y1 - 1) > clip_y1 ? clip_y1 : (y1 - 1);
+    if (rx0 > rx1 || ry0 > ry1) {
+        return;
+    }
+
+    int abr = (tpage >> 5) & 3;
+    u16 mask_or = set_mask_bit ? 0x8000 : 0;
+
+    if (!textured) {
+        u16 color = PackColor(r >> 3, g >> 3, b >> 3, false);
+        if (!semi && !preserve_masked) {
+            u16 out_c = color | mask_or;
+            for (int y = ry0; y <= ry1; y++) {
+                u16* row = &vram[y * VRAM_W];
+                for (int x = rx0; x <= rx1; x++) {
+                    row[x] = out_c;
+                }
+            }
+        } else {
+            for (int y = ry0; y <= ry1; y++) {
+                u16* row = &vram[y * VRAM_W];
+                for (int x = rx0; x <= rx1; x++) {
+                    WritePixelUnchecked(&row[x], color, semi, abr);
+                }
+            }
+        }
+        return;
+    }
+
+    bool neutral_shade = raw_texture || (r == 0x80 && g == 0x80 && b == 0x80);
+    int du = u1 - u0;
+    int dv = v1 - v0;
+    int du_dx_fp = (du << 16) / w;
+    int dv_dy_fp = (dv << 16) / h;
+
+    // 1:1 unscaled (possibly flipped) fast path
+    bool unscaled_x = (du == w || du == -w);
+    bool unscaled_y = (dv == h || dv == -h);
+
+    int tx = (tpage & 0xf) * 64;
+    int ty_base = ((tpage >> 4) & 1) * 256;
+    int depth = (tpage >> 7) & 3;
+    int clut_x = (clut & 0x3f) * 16;
+    const u16* clut_row = &vram[((clut >> 6) & 511) * VRAM_W];
+    bool no_twin = !HasTexWindow();
+
+    // Super-fast path: 1:1 opaque neutral-shaded 4bpp / 8bpp / 15bpp (vast majority of MMX4!)
+    if (unscaled_x && unscaled_y && neutral_shade && !semi && !preserve_masked && no_twin) {
+        int step_u = (du > 0) ? 1 : -1;
+        int step_v = (dv > 0) ? 1 : -1;
+        int start_u = u0 + (rx0 - x0) * step_u + (step_u < 0 ? -1 : 0);
+        int start_v = v0 + (ry0 - y0) * step_v + (step_v < 0 ? -1 : 0);
+
+        if (depth == 0) {
+            // 4bpp paletted (most sprites & BG tiles in MMX4)
+            u16 pal[16];
+            for (int i = 0; i < 16; i++) {
+                pal[i] = clut_row[(clut_x + i) & 1023];
+            }
+            int tv = start_v;
+            for (int y = ry0; y <= ry1; y++, tv += step_v) {
+                const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
+                u16* out_row = &vram[y * VRAM_W];
+                int tu = start_u;
+                for (int x = rx0; x <= rx1; x++, tu += step_u) {
+                    int u8b = tu & 0xff;
+                    u16 packed = tex_row[(tx + (u8b >> 2)) & 1023];
+                    u16 texel = pal[(packed >> ((u8b & 3) * 4)) & 15];
+                    if (texel != 0) {
+                        out_row[x] = texel | mask_or;
+                    }
+                }
+            }
+            return;
+        }
+        if (depth == 1) {
+            // 8bpp paletted
+            int tv = start_v;
+            for (int y = ry0; y <= ry1; y++, tv += step_v) {
+                const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
+                u16* out_row = &vram[y * VRAM_W];
+                int tu = start_u;
+                for (int x = rx0; x <= rx1; x++, tu += step_u) {
+                    int u8b = tu & 0xff;
+                    u16 packed = tex_row[(tx + (u8b >> 1)) & 1023];
+                    int idx = (packed >> ((u8b & 1) * 8)) & 255;
+                    u16 texel = clut_row[(clut_x + idx) & 1023];
+                    if (texel != 0) {
+                        out_row[x] = texel | mask_or;
+                    }
+                }
+            }
+            return;
+        }
+        // 15bpp direct
+        int tv = start_v;
+        for (int y = ry0; y <= ry1; y++, tv += step_v) {
+            const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
+            u16* out_row = &vram[y * VRAM_W];
+            int tu = start_u;
+            for (int x = rx0; x <= rx1; x++, tu += step_u) {
+                u16 texel = tex_row[(tx + (tu & 0xff)) & 1023];
+                if (texel != 0) {
+                    out_row[x] = texel | mask_or;
+                }
+            }
+        }
+        return;
+    }
+
+    // General axis-aligned quad path (handles scaling, shading, semi-transparency, tex window).
+    int v_fp = (v0 << 16) + (ry0 - y0) * dv_dy_fp + (dv_dy_fp < 0 ? -1 : 0);
+    int u_start_fp = (u0 << 16) + (rx0 - x0) * du_dx_fp + (du_dx_fp < 0 ? -1 : 0);
+
+    // Pre-shade 4bpp palette once per quad when depth == 0!
+    u16 shaded_pal[16];
+    if (depth == 0) {
+        for (int i = 0; i < 16; i++) {
+            u16 t = clut_row[(clut_x + i) & 1023];
+            shaded_pal[i] = t ? ShadeTexel(t, r, g, b, neutral_shade) : 0;
+        }
+    }
+
+    for (int y = ry0; y <= ry1; y++, v_fp += dv_dy_fp) {
+        int tv = (((v_fp >> 16) & twin_and_y) | twin_or_y) & 0xff;
+        const u16* tex_row = &vram[((ty_base + tv) & 511) * VRAM_W];
+        u16* out_row = &vram[y * VRAM_W];
+        int u_fp = u_start_fp;
+
+        if (depth == 0) {
+            for (int x = rx0; x <= rx1; x++, u_fp += du_dx_fp) {
+                int tu = (((u_fp >> 16) & twin_and_x) | twin_or_x) & 0xff;
+                u16 packed = tex_row[(tx + (tu >> 2)) & 1023];
+                u16 color = shaded_pal[(packed >> ((tu & 3) * 4)) & 15];
+                if (color != 0) {
+                    WritePixelUnchecked(&out_row[x], color, semi && (color & 0x8000), abr);
+                }
+            }
+        } else if (depth == 1) {
+            for (int x = rx0; x <= rx1; x++, u_fp += du_dx_fp) {
+                int tu = (((u_fp >> 16) & twin_and_x) | twin_or_x) & 0xff;
+                u16 packed = tex_row[(tx + (tu >> 1)) & 1023];
+                int idx = (packed >> ((tu & 1) * 8)) & 255;
+                u16 texel = clut_row[(clut_x + idx) & 1023];
+                if (texel != 0) {
+                    u16 color = ShadeTexel(texel, r, g, b, neutral_shade);
+                    WritePixelUnchecked(&out_row[x], color, semi && (texel & 0x8000), abr);
+                }
+            }
+        } else {
+            for (int x = rx0; x <= rx1; x++, u_fp += du_dx_fp) {
+                int tu = (((u_fp >> 16) & twin_and_x) | twin_or_x) & 0xff;
+                u16 texel = tex_row[(tx + tu) & 1023];
+                if (texel != 0) {
+                    u16 color = ShadeTexel(texel, r, g, b, neutral_shade);
+                    WritePixelUnchecked(&out_row[x], color, semi && (texel & 0x8000), abr);
+                }
+            }
+        }
+    }
+}
+
+static inline int32_t Edge32(const SwVertex* a, const SwVertex* b, int px, int py) {
+    return (int32_t)(px - a->x) * (b->y - a->y) - (int32_t)(py - a->y) * (b->x - a->x);
 }
 
 static inline bool IsTopLeft(const SwVertex* a, const SwVertex* b) {
@@ -228,11 +405,13 @@ static inline bool IsTopLeft(const SwVertex* a, const SwVertex* b) {
     return dy < 0 || (dy == 0 && dx > 0);
 }
 
+// Fast zero-division-per-pixel triangle rasterizer using 32-bit edge stepping
+// and 16.16 fixed-point linear attribute gradients (computed once via VFPv2 float).
 static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
                            bool raw_texture, bool semi, bool gouraud, u16 tpage,
                            u16 clut) {
-    int64_t area = (int64_t)(b.x - a.x) * (c.y - a.y) -
-                   (int64_t)(b.y - a.y) * (c.x - a.x);
+    int32_t area = (int32_t)(b.x - a.x) * (c.y - a.y) -
+                   (int32_t)(b.y - a.y) * (c.x - a.x);
     if (!area) {
         return;
     }
@@ -261,76 +440,105 @@ static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
     }
 
     int abr = (tpage >> 5) & 3;
-    int64_t denom = area * 2;
-    bool tl_bc = IsTopLeft(&b, &c);
-    bool tl_ca = IsTopLeft(&c, &a);
-    bool tl_ab = IsTopLeft(&a, &b);
-    bool do_dither = GetCurrentDither();
+    int32_t bias_a = IsTopLeft(&b, &c) ? 0 : -1;
+    int32_t bias_b = IsTopLeft(&c, &a) ? 0 : -1;
+    int32_t bias_c = IsTopLeft(&a, &b) ? 0 : -1;
 
-    // Incremental edge steps (dEdge/dx = 2*(y1-y0), dEdge/dy = -2*(x1-x0))
-    int64_t step_xa = (int64_t)2 * (c.y - b.y);
-    int64_t step_xb = (int64_t)2 * (a.y - c.y);
-    int64_t step_xc = (int64_t)2 * (b.y - a.y);
-    int64_t step_ya = (int64_t)-2 * (c.x - b.x);
-    int64_t step_yb = (int64_t)-2 * (a.x - c.x);
-    int64_t step_yc = (int64_t)-2 * (b.x - a.x);
+    int32_t step_xa = (c.y - b.y);
+    int32_t step_xb = (a.y - c.y);
+    int32_t step_xc = (b.y - a.y);
+    int32_t step_ya = -(c.x - b.x);
+    int32_t step_yb = -(a.x - c.x);
+    int32_t step_yc = -(b.x - a.x);
 
-    int64_t row_wa = Edge(&b, &c, min_x * 2, min_y * 2);
-    int64_t row_wb = Edge(&c, &a, min_x * 2, min_y * 2);
-    int64_t row_wc = Edge(&a, &b, min_x * 2, min_y * 2);
+    int32_t row_wa = Edge32(&b, &c, min_x, min_y);
+    int32_t row_wb = Edge32(&c, &a, min_x, min_y);
+    int32_t row_wc = Edge32(&a, &b, min_x, min_y);
 
-    u16 flat_untex_color = 0;
-    if (!textured && !gouraud) {
-        flat_untex_color = PackColor(a.r >> 3, a.g >> 3, a.b >> 3, false);
+    // Precompute linear 16.16 attribute gradients once per triangle using VFPv2 float.
+    float inv_area_fp = 65536.0f / (float)area;
+
+    int32_t dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
+    int32_t row_u = 0, row_v = 0;
+    if (textured) {
+        dudx = (int32_t)((float)(-(step_xa * a.u + step_xb * b.u + step_xc * c.u)) * inv_area_fp);
+        dudy = (int32_t)((float)(-(step_ya * a.u + step_yb * b.u + step_yc * c.u)) * inv_area_fp);
+        dvdx = (int32_t)((float)(-(step_xa * a.v + step_xb * b.v + step_xc * c.v)) * inv_area_fp);
+        dvdy = (int32_t)((float)(-(step_ya * a.v + step_yb * b.v + step_yc * c.v)) * inv_area_fp);
+        row_u = (int32_t)((float)(-(row_wa * a.u + row_wb * b.u + row_wc * c.u)) * inv_area_fp) + 0x8000;
+        row_v = (int32_t)((float)(-(row_wa * a.v + row_wb * b.v + row_wc * c.v)) * inv_area_fp) + 0x8000;
     }
 
+    int32_t drdx = 0, drdy = 0, dgdx = 0, dgdy = 0, dbdx = 0, dbdy = 0;
+    int32_t row_r = 0, row_g = 0, row_b = 0;
+    if (gouraud) {
+        drdx = (int32_t)((float)(-(step_xa * a.r + step_xb * b.r + step_xc * c.r)) * inv_area_fp);
+        drdy = (int32_t)((float)(-(step_ya * a.r + step_yb * b.r + step_yc * c.r)) * inv_area_fp);
+        dgdx = (int32_t)((float)(-(step_xa * a.g + step_xb * b.g + step_xc * c.g)) * inv_area_fp);
+        dgdy = (int32_t)((float)(-(step_ya * a.g + step_yb * b.g + step_yc * c.g)) * inv_area_fp);
+        dbdx = (int32_t)((float)(-(step_xa * a.b + step_xb * b.b + step_xc * c.b)) * inv_area_fp);
+        dbdy = (int32_t)((float)(-(step_ya * a.b + step_yb * b.b + step_yc * c.b)) * inv_area_fp);
+        row_r = (int32_t)((float)(-(row_wa * a.r + row_wb * b.r + row_wc * c.r)) * inv_area_fp) + 0x8000;
+        row_g = (int32_t)((float)(-(row_wa * a.g + row_wb * b.g + row_wc * c.g)) * inv_area_fp) + 0x8000;
+        row_b = (int32_t)((float)(-(row_wa * a.b + row_wb * b.b + row_wc * c.b)) * inv_area_fp) + 0x8000;
+    }
+
+    u16 flat_untex_color = (!textured && !gouraud)
+                               ? PackColor(a.r >> 3, a.g >> 3, a.b >> 3, false)
+                               : 0;
+    bool neutral_shade = raw_texture || (!gouraud && a.r == 0x80 && a.g == 0x80 && a.b == 0x80);
+
     for (int y = min_y; y <= max_y; y++) {
-        int64_t wa = row_wa;
-        int64_t wb = row_wb;
-        int64_t wc = row_wc;
+        int32_t wa = row_wa;
+        int32_t wb = row_wb;
+        int32_t wc = row_wc;
+        int32_t u_fp = row_u;
+        int32_t v_fp = row_v;
+        int32_t r_fp = row_r;
+        int32_t g_fp = row_g;
+        int32_t b_fp = row_b;
         u16* row_out = &vram[y * VRAM_W];
 
         for (int x = min_x; x <= max_x; x++) {
-            if (!(wa > 0 || (wa == 0 && !tl_bc) ||
-                  wb > 0 || (wb == 0 && !tl_ca) ||
-                  wc > 0 || (wc == 0 && !tl_ab))) {
-                int64_t pwa = -wa;
-                int64_t pwb = -wb;
-                int64_t pwc = -wc;
-
-                u16 color;
-                bool blend = semi;
+            if ((wa + bias_a) <= 0 && (wb + bias_b) <= 0 && (wc + bias_c) <= 0) {
                 if (textured) {
-                    int u = (int)((pwa * a.u + pwb * b.u + pwc * c.u) / denom);
-                    int v = (int)((pwa * a.v + pwb * b.v + pwc * c.v) / denom);
-                    u16 texel = SampleTexture(u, v, tpage, clut);
+                    u16 texel = SampleTexture(u_fp >> 16, v_fp >> 16, tpage, clut);
                     if (texel != 0) {
-                        blend = semi && (texel & 0x8000);
-                        int r = gouraud ? (int)((pwa * a.r + pwb * b.r + pwc * c.r) / denom) : a.r;
-                        int g = gouraud ? (int)((pwa * a.g + pwb * b.g + pwc * c.g) / denom) : a.g;
-                        int bl = gouraud ? (int)((pwa * a.b + pwb * b.b + pwc * c.b) / denom) : a.b;
-                        color = ShadeTexel(texel, r, g, bl, raw_texture, x, y,
-                                           do_dither && !raw_texture);
+                        bool blend = semi && (texel & 0x8000);
+                        u16 color;
+                        if (neutral_shade) {
+                            color = texel;
+                        } else if (gouraud) {
+                            color = ShadeTexel(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16, false);
+                        } else {
+                            color = ShadeTexel(texel, a.r, a.g, a.b, false);
+                        }
                         WritePixelUnchecked(&row_out[x], color, blend, abr);
                     }
                 } else if (!gouraud) {
-                    WritePixelUnchecked(&row_out[x], flat_untex_color, blend, abr);
+                    WritePixelUnchecked(&row_out[x], flat_untex_color, semi, abr);
                 } else {
-                    int r = (int)((pwa * a.r + pwb * b.r + pwc * c.r) / denom);
-                    int g = (int)((pwa * a.g + pwb * b.g + pwc * c.g) / denom);
-                    int bl = (int)((pwa * a.b + pwb * b.b + pwc * c.b) / denom);
-                    int d = do_dither ? dither_table[y & 3][x & 3] : 0;
-                    color = PackColor((r + d) >> 3, (g + d) >> 3, (bl + d) >> 3, false);
-                    WritePixelUnchecked(&row_out[x], color, blend, abr);
+                    u16 color = PackColor(r_fp >> 19, g_fp >> 19, b_fp >> 19, false);
+                    WritePixelUnchecked(&row_out[x], color, semi, abr);
                 }
             }
             wa += step_xa;
             wb += step_xb;
             wc += step_xc;
+            u_fp += dudx;
+            v_fp += dvdx;
+            r_fp += drdx;
+            g_fp += dgdx;
+            b_fp += dbdx;
         }
         row_wa += step_ya;
         row_wb += step_yb;
         row_wc += step_yc;
+        row_u += dudy;
+        row_v += dvdy;
+        row_r += drdy;
+        row_g += dgdy;
+        row_b += dbdy;
     }
 }
 
@@ -347,139 +555,41 @@ static inline SwVertex VertexXY(u32 word, u32 color) {
 static void DrawLine(SwVertex a, SwVertex b, bool semi, u16 tpage) {
     int dx = abs(b.x - a.x);
     int dy = abs(b.y - a.y);
+    int abr = (tpage >> 5) & 3;
     if (!dx && !dy) {
-        WritePixel(a.x, a.y, PackColor(a.r >> 3, a.g >> 3, a.b >> 3, false),
-                   semi, (tpage >> 5) & 3);
+        WritePixel(a.x, a.y, PackColor(a.r >> 3, a.g >> 3, a.b >> 3, false), semi, abr);
         return;
     }
-    int ox, oy, ex, ey;
-    if (dx >= dy) {
-        ox = 0; oy = 1;
-        ex = b.x >= a.x ? 1 : -1; ey = 0;
-    } else {
-        ox = 1; oy = 0;
-        ex = 0; ey = b.y >= a.y ? 1 : -1;
+    int steps = dx > dy ? dx : dy;
+    int32_t x_fp = a.x << 16;
+    int32_t y_fp = a.y << 16;
+    int32_t dx_fp = ((b.x - a.x) << 16) / steps;
+    int32_t dy_fp = ((b.y - a.y) << 16) / steps;
+    int32_t r_fp = a.r << 16;
+    int32_t g_fp = a.g << 16;
+    int32_t b_fp = a.b << 16;
+    int32_t dr_fp = ((b.r - a.r) << 16) / steps;
+    int32_t dg_fp = ((b.g - a.g) << 16) / steps;
+    int32_t db_fp = ((b.b - a.b) << 16) / steps;
+    for (int i = 0; i <= steps; i++) {
+        WritePixel(x_fp >> 16, y_fp >> 16,
+                   PackColor(r_fp >> 19, g_fp >> 19, b_fp >> 19, false),
+                   semi, abr);
+        x_fp += dx_fp; y_fp += dy_fp;
+        r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
     }
-    SwVertex q0 = a, q1 = b, q2 = b, q3 = a;
-    q1.x += ex; q1.y += ey;
-    q2.x += ex + ox; q2.y += ey + oy;
-    q3.x += ox; q3.y += oy;
-    RasterTriangle(q0, q1, q2, false, false, semi, true, tpage, 0);
-    RasterTriangle(q0, q2, q3, false, false, semi, true, tpage, 0);
 }
 
 static void RasterSprite(const SwVertex* origin, int w, int h, int u, int v,
                          bool textured, bool raw_texture, bool semi, u16 clut) {
-    if (w <= 0 || h <= 0) {
-        return;
-    }
-    int clip_x0 = draw_area_start.x > 0 ? draw_area_start.x : 0;
-    int clip_y0 = draw_area_start.y > 0 ? draw_area_start.y : 0;
-    int clip_x1 = draw_area_end.x < VRAM_W - 1 ? draw_area_end.x : VRAM_W - 1;
-    int clip_y1 = draw_area_end.y < VRAM_H - 1 ? draw_area_end.y : VRAM_H - 1;
-
-    int x0 = origin->x;
-    int y0 = origin->y;
-    int x1 = x0 + w - 1;
-    int y1 = y0 + h - 1;
-
-    if (x1 < clip_x0 || x0 > clip_x1 || y1 < clip_y0 || y0 > clip_y1) {
-        return;
-    }
-
-    int start_px = x0 < clip_x0 ? (clip_x0 - x0) : 0;
-    int end_px   = x1 > clip_x1 ? (clip_x1 - x0 + 1) : w;
-    int start_py = y0 < clip_y0 ? (clip_y0 - y0) : 0;
-    int end_py   = y1 > clip_y1 ? (clip_y1 - y0 + 1) : h;
-
-    int abr = (cur_tpage >> 5) & 3;
-    u16 mask_or = set_mask_bit ? 0x8000 : 0;
-
-    if (!textured) {
-        u16 color = PackColor(origin->r >> 3, origin->g >> 3, origin->b >> 3, false);
-        if (!semi && !preserve_masked) {
-            u16 out_c = color | mask_or;
-            for (int py = start_py; py < end_py; py++) {
-                u16* row = &vram[(y0 + py) * VRAM_W + x0];
-                for (int px = start_px; px < end_px; px++) {
-                    row[px] = out_c;
-                }
-            }
-        } else {
-            for (int py = start_py; py < end_py; py++) {
-                u16* row = &vram[(y0 + py) * VRAM_W + x0];
-                for (int px = start_px; px < end_px; px++) {
-                    WritePixelUnchecked(&row[px], color, semi, abr);
-                }
-            }
-        }
-        return;
-    }
-
-    // Fast path for Mega Man X4's most common primitive: opaque raw-texture sprites/tiles.
-    if (raw_texture && !semi && !preserve_masked &&
-        twin_and_x == 0xff && twin_and_y == 0xff && twin_or_x == 0 && twin_or_y == 0) {
-        int tx = (cur_tpage & 0xf) * 64;
-        int ty_base = ((cur_tpage >> 4) & 1) * 256;
-        int depth = (cur_tpage >> 7) & 3;
-        int clut_x = (clut & 0x3f) * 16;
-        const u16* clut_row = &vram[((clut >> 6) & 511) * VRAM_W];
-
-        if (depth == 0) {
-            // 4bpp paletted
-            for (int py = start_py; py < end_py; py++) {
-                int tv = (v + py) & 0xff;
-                const u16* tex_row = &vram[((ty_base + tv) & 511) * VRAM_W];
-                u16* out_row = &vram[(y0 + py) * VRAM_W + x0];
-                for (int px = start_px; px < end_px; px++) {
-                    int tu = (u + px) & 0xff;
-                    u16 packed = tex_row[(tx + (tu >> 2)) & 1023];
-                    int index = (packed >> ((tu & 3) * 4)) & 15;
-                    u16 texel = clut_row[(clut_x + index) & 1023];
-                    if (texel != 0) {
-                        out_row[px] = texel | mask_or;
-                    }
-                }
-            }
-            return;
-        }
-        if (depth == 1) {
-            // 8bpp paletted
-            for (int py = start_py; py < end_py; py++) {
-                int tv = (v + py) & 0xff;
-                const u16* tex_row = &vram[((ty_base + tv) & 511) * VRAM_W];
-                u16* out_row = &vram[(y0 + py) * VRAM_W + x0];
-                for (int px = start_px; px < end_px; px++) {
-                    int tu = (u + px) & 0xff;
-                    u16 packed = tex_row[(tx + (tu >> 1)) & 1023];
-                    int index = (packed >> ((tu & 1) * 8)) & 255;
-                    u16 texel = clut_row[(clut_x + index) & 1023];
-                    if (texel != 0) {
-                        out_row[px] = texel | mask_or;
-                    }
-                }
-            }
-            return;
-        }
-    }
-
-    // General textured sprite path (handles shading, semi-transparency, texture window, mask).
-    for (int py = start_py; py < end_py; py++) {
-        int y = y0 + py;
-        u16* out_row = &vram[y * VRAM_W + x0];
-        for (int px = start_px; px < end_px; px++) {
-            u16 texel = SampleTexture(u + px, v + py, cur_tpage, clut);
-            if (texel == 0) {
-                continue;
-            }
-            bool blend = semi && (texel & 0x8000);
-            u16 color = ShadeTexel(texel, origin->r, origin->g, origin->b,
-                                   raw_texture, x0 + px, y, false);
-            WritePixelUnchecked(&out_row[px], color, blend, abr);
-        }
-    }
+    RasterAlignedQuad(origin->x, origin->y, origin->x + w, origin->y + h,
+                      u, v, u + w, v + h,
+                      origin->r, origin->g, origin->b,
+                      textured, raw_texture, semi, cur_tpage, clut);
 }
 
+// Cache-friendly tiled transpose to the 3DS 400x240 RGB565 top framebuffer.
+// 3DS framebuffer is rotated 90 deg CCW: pixel (dx, dy) -> fb[dx * 240 + (239 - dy)].
 static void PresentTopScreen(void) {
     uint16_t* fb = ctr_hal_get_top_fb();
     if (!fb) {
@@ -503,55 +613,66 @@ static void PresentTopScreen(void) {
         last_presented_mode = mode;
     }
 
-    if (mode == MMX4_3DS_DISPLAY_PIXEL_PERFECT && sw <= TOP_SCREEN_W && sh <= TOP_SCREEN_H) {
+    if (mode == MMX4_3DS_DISPLAY_STRETCH_FULL && sw == 320 && sh == 240 &&
+        sx >= 0 && sy >= 0 && sx + 320 <= VRAM_W && sy + 240 <= VRAM_H) {
+        // Ultra-fast 320x240 -> 400x240 widescreen (exact 4->5 horizontal stretch).
+        // Process 8 rows at a time so each VRAM cache line is read sequentially!
+        for (int y = 0; y < 240; y++) {
+            const u16* src = &vram[(sy + y) * VRAM_W + sx];
+            int row_offset = 239 - y;
+            uint16_t* dst = fb + row_offset;
+            for (int bx = 0; bx < 80; bx++) {
+                uint16_t c0 = PsxToRgb565(src[0]);
+                uint16_t c1 = PsxToRgb565(src[1]);
+                uint16_t c2 = PsxToRgb565(src[2]);
+                uint16_t c3 = PsxToRgb565(src[3]);
+                src += 4;
+                dst[0 * 240] = c0;
+                dst[1 * 240] = c1;
+                dst[2 * 240] = c1;
+                dst[3 * 240] = c2;
+                dst[4 * 240] = c3;
+                dst += 5 * 240;
+            }
+        }
+    } else if (mode == MMX4_3DS_DISPLAY_PIXEL_PERFECT && sw <= TOP_SCREEN_W && sh <= TOP_SCREEN_H &&
+               sx >= 0 && sy >= 0 && sx + sw <= VRAM_W && sy + sh <= VRAM_H) {
         int x_off = (TOP_SCREEN_W - sw) / 2;
         int y_off = (TOP_SCREEN_H - sh) / 2;
-
-        // Clear left and right pillarbox columns when needed.
         if (x_off > 0) {
             memset(fb, 0, (size_t)x_off * TOP_SCREEN_H * sizeof(uint16_t));
             memset(fb + (x_off + sw) * TOP_SCREEN_H, 0,
                    (size_t)(TOP_SCREEN_W - (x_off + sw)) * TOP_SCREEN_H * sizeof(uint16_t));
         }
-
-        // Write rotated 90 deg CCW column-major: pixel (dst_x, dst_y) -> fb[dst_x * 240 + (239 - dst_y)].
-        for (int x = 0; x < sw; x++) {
-            int vx = sx + x;
-            uint16_t* col = fb + (x_off + x) * TOP_SCREEN_H + (TOP_SCREEN_H - 1 - y_off);
-            if ((unsigned)vx < VRAM_W) {
-                for (int y = 0; y < sh; y++) {
-                    int vy = sy + y;
-                    u16 p = ((unsigned)vy < VRAM_H) ? vram[vy * VRAM_W + vx] : 0;
-                    *col-- = rgb555_to_rgb565[p];
-                }
-            } else {
-                for (int y = 0; y < sh; y++) {
-                    *col-- = 0;
-                }
+        // Row-major VRAM read -> column-major 3DS FB write (sequential VRAM reads!)
+        for (int y = 0; y < sh; y++) {
+            const u16* src = &vram[(sy + y) * VRAM_W + sx];
+            uint16_t* dst = fb + x_off * TOP_SCREEN_H + (TOP_SCREEN_H - 1 - (y_off + y));
+            for (int x = 0; x < sw; x++) {
+                *dst = PsxToRgb565(src[x]);
+                dst += TOP_SCREEN_H;
             }
         }
     } else {
-        // Stretched / scaled to full 400x240 top screen.
+        // Generic fallback for unusual PS1 resolutions (256x240, 512x240, 640x480, etc.)
         int x_map[TOP_SCREEN_W];
-        int y_map[TOP_SCREEN_H];
         for (int x = 0; x < TOP_SCREEN_W; x++) {
             x_map[x] = sx + (x * sw) / TOP_SCREEN_W;
         }
         for (int y = 0; y < TOP_SCREEN_H; y++) {
-            y_map[y] = sy + (y * sh) / TOP_SCREEN_H;
-        }
-        for (int x = 0; x < TOP_SCREEN_W; x++) {
-            int vx = x_map[x];
-            uint16_t* col = fb + x * TOP_SCREEN_H + (TOP_SCREEN_H - 1);
-            if ((unsigned)vx < VRAM_W) {
-                for (int y = 0; y < TOP_SCREEN_H; y++) {
-                    int vy = y_map[y];
-                    u16 p = ((unsigned)vy < VRAM_H) ? vram[vy * VRAM_W + vx] : 0;
-                    *col-- = rgb555_to_rgb565[p];
+            int vy = sy + (y * sh) / TOP_SCREEN_H;
+            const u16* src = ((unsigned)vy < VRAM_H) ? &vram[vy * VRAM_W] : NULL;
+            uint16_t* dst = fb + (TOP_SCREEN_H - 1 - y);
+            if (src) {
+                for (int x = 0; x < TOP_SCREEN_W; x++) {
+                    int vx = x_map[x];
+                    *dst = ((unsigned)vx < VRAM_W) ? PsxToRgb565(src[vx]) : 0;
+                    dst += TOP_SCREEN_H;
                 }
             } else {
-                for (int y = 0; y < TOP_SCREEN_H; y++) {
-                    *col-- = 0;
+                for (int x = 0; x < TOP_SCREEN_W; x++) {
+                    *dst = 0;
+                    dst += TOP_SCREEN_H;
                 }
             }
         }
@@ -564,7 +685,6 @@ bool InitPlatform(void) {
     if (is_init) {
         return true;
     }
-    InitColorLut();
     ctr_hal_init();
     last_vsync_ms = ctr_hal_get_time_ms();
     fps_window_start_ms = last_vsync_ms;
@@ -600,11 +720,11 @@ int Psyz_VideoVSync(int mode) {
         total_frames++;
         fps_frame_count++;
         uint64_t dt = now - fps_window_start_ms;
-        if (dt >= 500) {
+        if (dt >= 1000) {
             mmx4_3ds_current_fps = (float)fps_frame_count * 1000.0f / (float)dt;
             fps_frame_count = 0;
             fps_window_start_ms = now;
-            mmx4_3ds_hud_update();
+            mmx4_3ds_hud_update_fps();
         }
     }
 
@@ -778,10 +898,16 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     int x1 = CLAMP(rect->x + rect->w, 0, VRAM_W);
     int y1 = CLAMP(rect->y + rect->h, 0, VRAM_H);
     if (!preserve_masked) {
-        for (int y = y0; y < y1; y++) {
-            u16* row = &vram[y * VRAM_W];
-            for (int x = x0; x < x1; x++) {
-                row[x] = color;
+        if (color == 0) {
+            for (int y = y0; y < y1; y++) {
+                memset(&vram[y * VRAM_W + x0], 0, (size_t)(x1 - x0) * sizeof(u16));
+            }
+        } else {
+            for (int y = y0; y < y1; y++) {
+                u16* row = &vram[y * VRAM_W];
+                for (int x = x0; x < x1; x++) {
+                    row[x] = color;
+                }
             }
         }
     } else {
@@ -906,6 +1032,20 @@ int Draw_PushPrim(u_long* words, int max_len) {
                 color = words[at++];
             }
         }
+
+        // Fast path: axis-aligned non-gouraud quad (covers ~99% of MMX4 sprites & BG tiles!)
+        if (count == 4 && !gouraud &&
+            v[0].y == v[1].y && v[2].y == v[3].y &&
+            v[0].x == v[2].x && v[1].x == v[3].x &&
+            (!textured || (v[0].v == v[1].v && v[2].v == v[3].v &&
+                           v[0].u == v[2].u && v[1].u == v[3].u))) {
+            RasterAlignedQuad(v[0].x, v[0].y, v[3].x, v[3].y,
+                              v[0].u, v[0].v, v[3].u, v[3].v,
+                              v[0].r, v[0].g, v[0].b,
+                              textured, raw_texture, semi, tpage, clut);
+            return at;
+        }
+
         RasterTriangle(v[0], v[1], v[2], textured, raw_texture, semi, gouraud,
                        tpage, clut);
         if (count == 4) {

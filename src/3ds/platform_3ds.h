@@ -20,8 +20,9 @@ extern volatile bool mmx4_3ds_audio_active;
 // Input helper used by src/pc/input.c on 3DS (returns PS1 PAD* bitmask).
 uint16_t mmx4_3ds_read_buttons(void);
 
-// Bottom-screen HUD refresh (throttled internally).
+// Bottom-screen HUD refresh (full redraw vs fast in-place FPS line update).
 void mmx4_3ds_hud_update(void);
+void mmx4_3ds_hud_update_fps(void);
 
 // Log a status line to the bottom-screen log buffer.
 void mmx4_3ds_hud_set_disc(const char* path);
