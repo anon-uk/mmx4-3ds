@@ -108,6 +108,7 @@ static inline u16 PackColor(int r, int g, int b, bool mask) {
 static inline uint16_t PsxToRgb565(uint16_t p) {
     return (uint16_t)(((p & 0x001Fu) << 11) |
                       ((p & 0x03E0u) << 1) |
+                      ((p & 0x0200u) >> 4) |
                       ((p >> 10) & 0x001Fu));
 }
 
@@ -268,9 +269,9 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     int du_dx_fp = (du << 16) / w;
     int dv_dy_fp = (dv << 16) / h;
 
-    // 1:1 unscaled (possibly flipped) fast path
-    bool unscaled_x = (du == w || du == -w);
-    bool unscaled_y = (dv == h || dv == -h);
+    // 1:1 unflipped fast path (positive UV step only; flipped/scaled use exact fixed-point below)
+    bool unscaled_x = (du == w);
+    bool unscaled_y = (dv == h);
 
     int tx = (tpage & 0xf) * 64;
     int ty_base = ((tpage >> 4) & 1) * 256;
@@ -279,12 +280,10 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
     const u16* clut_row = &vram[((clut >> 6) & 511) * VRAM_W];
     bool no_twin = !HasTexWindow();
 
-    // Super-fast path: 1:1 opaque neutral-shaded 4bpp / 8bpp / 15bpp (vast majority of MMX4!)
+    // Super-fast path: 1:1 unflipped opaque neutral-shaded 4bpp / 8bpp / 15bpp
     if (unscaled_x && unscaled_y && neutral_shade && !semi && !preserve_masked && no_twin) {
-        int step_u = (du > 0) ? 1 : -1;
-        int step_v = (dv > 0) ? 1 : -1;
-        int start_u = u0 + (rx0 - x0) * step_u + (step_u < 0 ? -1 : 0);
-        int start_v = v0 + (ry0 - y0) * step_v + (step_v < 0 ? -1 : 0);
+        int start_u = u0 + (rx0 - x0);
+        int start_v = v0 + (ry0 - y0);
 
         if (depth == 0) {
             // 4bpp paletted (most sprites & BG tiles in MMX4)
@@ -293,11 +292,11 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
                 pal[i] = clut_row[(clut_x + i) & 1023];
             }
             int tv = start_v;
-            for (int y = ry0; y <= ry1; y++, tv += step_v) {
+            for (int y = ry0; y <= ry1; y++, tv++) {
                 const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
                 u16* out_row = &vram[y * VRAM_W];
                 int tu = start_u;
-                for (int x = rx0; x <= rx1; x++, tu += step_u) {
+                for (int x = rx0; x <= rx1; x++, tu++) {
                     int u8b = tu & 0xff;
                     u16 packed = tex_row[(tx + (u8b >> 2)) & 1023];
                     u16 texel = pal[(packed >> ((u8b & 3) * 4)) & 15];
@@ -311,11 +310,11 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         if (depth == 1) {
             // 8bpp paletted
             int tv = start_v;
-            for (int y = ry0; y <= ry1; y++, tv += step_v) {
+            for (int y = ry0; y <= ry1; y++, tv++) {
                 const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
                 u16* out_row = &vram[y * VRAM_W];
                 int tu = start_u;
-                for (int x = rx0; x <= rx1; x++, tu += step_u) {
+                for (int x = rx0; x <= rx1; x++, tu++) {
                     int u8b = tu & 0xff;
                     u16 packed = tex_row[(tx + (u8b >> 1)) & 1023];
                     int idx = (packed >> ((u8b & 1) * 8)) & 255;
@@ -329,11 +328,11 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         }
         // 15bpp direct
         int tv = start_v;
-        for (int y = ry0; y <= ry1; y++, tv += step_v) {
+        for (int y = ry0; y <= ry1; y++, tv++) {
             const u16* tex_row = &vram[((ty_base + (tv & 0xff)) & 511) * VRAM_W];
             u16* out_row = &vram[y * VRAM_W];
             int tu = start_u;
-            for (int x = rx0; x <= rx1; x++, tu += step_u) {
+            for (int x = rx0; x <= rx1; x++, tu++) {
                 u16 texel = tex_row[(tx + (tu & 0xff)) & 1023];
                 if (texel != 0) {
                     out_row[x] = texel | mask_or;
@@ -343,9 +342,9 @@ static void RasterAlignedQuad(int x0, int y0, int x1, int y1,
         return;
     }
 
-    // General axis-aligned quad path (handles scaling, shading, semi-transparency, tex window).
-    int v_fp = (v0 << 16) + (ry0 - y0) * dv_dy_fp + (dv_dy_fp < 0 ? -1 : 0);
-    int u_start_fp = (u0 << 16) + (rx0 - x0) * du_dx_fp + (du_dx_fp < 0 ? -1 : 0);
+    // General axis-aligned quad path (handles flipping, scaling, shading, semi-transparency, tex window).
+    int v_fp = (v0 << 16) + (ry0 - y0) * dv_dy_fp;
+    int u_start_fp = (u0 << 16) + (rx0 - x0) * du_dx_fp;
 
     // Pre-shade 4bpp palette once per quad when depth == 0!
     u16 shaded_pal[16];
@@ -440,9 +439,9 @@ static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
     }
 
     int abr = (tpage >> 5) & 3;
-    int32_t bias_a = IsTopLeft(&b, &c) ? 0 : -1;
-    int32_t bias_b = IsTopLeft(&c, &a) ? 0 : -1;
-    int32_t bias_c = IsTopLeft(&a, &b) ? 0 : -1;
+    int32_t bias_a = IsTopLeft(&b, &c) ? 0 : 1;
+    int32_t bias_b = IsTopLeft(&c, &a) ? 0 : 1;
+    int32_t bias_c = IsTopLeft(&a, &b) ? 0 : 1;
 
     int32_t step_xa = (c.y - b.y);
     int32_t step_xb = (a.y - c.y);
@@ -465,8 +464,8 @@ static void RasterTriangle(SwVertex a, SwVertex b, SwVertex c, bool textured,
         dudy = (int32_t)((float)(-(step_ya * a.u + step_yb * b.u + step_yc * c.u)) * inv_area_fp);
         dvdx = (int32_t)((float)(-(step_xa * a.v + step_xb * b.v + step_xc * c.v)) * inv_area_fp);
         dvdy = (int32_t)((float)(-(step_ya * a.v + step_yb * b.v + step_yc * c.v)) * inv_area_fp);
-        row_u = (int32_t)((float)(-(row_wa * a.u + row_wb * b.u + row_wc * c.u)) * inv_area_fp) + 0x8000;
-        row_v = (int32_t)((float)(-(row_wa * a.v + row_wb * b.v + row_wc * c.v)) * inv_area_fp) + 0x8000;
+        row_u = (int32_t)((float)(-(row_wa * a.u + row_wb * b.u + row_wc * c.u)) * inv_area_fp);
+        row_v = (int32_t)((float)(-(row_wa * a.v + row_wb * b.v + row_wc * c.v)) * inv_area_fp);
     }
 
     int32_t drdx = 0, drdy = 0, dgdx = 0, dgdy = 0, dbdx = 0, dbdy = 0;

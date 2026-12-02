@@ -8,8 +8,8 @@
 
 #define AUDIO_SAMPLE_RATE 44100.0f
 #define AUDIO_CHANNELS 2
-#define AUDIO_BUF_FRAMES 1536
-#define AUDIO_NUM_BUFS 3
+#define AUDIO_BUF_FRAMES 1024
+#define AUDIO_NUM_BUFS 4
 #define AUDIO_BUF_BYTES (AUDIO_BUF_FRAMES * AUDIO_CHANNELS * sizeof(int16_t))
 
 static bool g_gfx_initialized = false;
@@ -22,6 +22,7 @@ static CtrAudioFillFn g_audio_fill_cb = NULL;
 static RecursiveLock g_audio_lock;
 static Thread g_audio_thread = NULL;
 static int16_t* g_audio_pcm = NULL;
+static int16_t g_audio_mix_tmp[AUDIO_BUF_FRAMES * AUDIO_CHANNELS];
 static ndspWaveBuf g_wave_bufs[AUDIO_NUM_BUFS];
 static LightEvent g_audio_event;
 
@@ -39,7 +40,8 @@ static void audio_thread_main(void* arg) {
                 g_wave_bufs[i].status == NDSP_WBUF_FREE) {
                 int16_t* dst = g_audio_pcm + i * (AUDIO_BUF_FRAMES * AUDIO_CHANNELS);
                 if (g_audio_fill_cb) {
-                    g_audio_fill_cb(dst, AUDIO_BUF_FRAMES);
+                    g_audio_fill_cb(g_audio_mix_tmp, AUDIO_BUF_FRAMES);
+                    memcpy(dst, g_audio_mix_tmp, AUDIO_BUF_BYTES);
                 } else {
                     memset(dst, 0, AUDIO_BUF_BYTES);
                 }
@@ -53,7 +55,7 @@ static void audio_thread_main(void* arg) {
             }
         }
         if (!queued_any && !g_audio_stop) {
-            LightEvent_WaitTimeout(&g_audio_event, 20000000LL);
+            LightEvent_WaitTimeout(&g_audio_event, 10000000LL);
         }
     }
 }
@@ -161,7 +163,7 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
 
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspChnReset(0);
-    ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+    ndspChnSetInterp(0, NDSP_INTERP_NONE);
     ndspChnSetRate(0, AUDIO_SAMPLE_RATE);
     ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
     float mix[12] = {1.0f, 1.0f};
@@ -171,16 +173,13 @@ int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
     g_audio_fill_cb = fill_cb;
     g_audio_stop = false;
 
-    // Prefer dedicated Core 2 on New 3DS, then Core 1 (30% cap), then Core 0.
+    // Prefer dedicated Core 2 on New 3DS; otherwise Core 0 (-2) at higher priority
+    // (avoiding Old 3DS Core 1's 30% CPU throttle which starves 44.1kHz SPU mixing).
     int32_t prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    int32_t audio_prio = prio > 0x18 ? prio - 1 : 0x18;
+    int32_t audio_prio = prio > 0x18 ? prio - 2 : 0x18;
 
-    APT_SetAppCpuTimeLimit(30);
     g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, 2, false);
-    if (!g_audio_thread) {
-        g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, 1, false);
-    }
     if (!g_audio_thread) {
         g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, -2, false);
     }
