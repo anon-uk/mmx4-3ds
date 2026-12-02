@@ -1,6 +1,11 @@
 #include "common.h"
 
+#ifdef __3DS__
+#include <stdint.h>
+extern uint16_t mmx4_3ds_read_buttons(void);
+#else
 #include <SDL3/SDL.h>
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -417,6 +422,9 @@ static u16 oracle_input(void)
 
 static u16 keyboard_input(void)
 {
+#ifdef __3DS__
+    return (u16)mmx4_3ds_read_buttons();
+#else
     const bool* keys = SDL_GetKeyboardState(NULL);
     u16 buttons = 0;
 
@@ -443,6 +451,7 @@ static u16 keyboard_input(void)
     if (keys[SDL_SCANCODE_V])
         buttons |= PADRup;
     return buttons;
+#endif
 }
 
 void mmx4_pc_input_update(u8* pad_buffer)

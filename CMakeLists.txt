@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(mmx4_pc C)
+project(mmx4_pc C ASM)
 
-if(NOT CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin|Windows")
-    message(FATAL_ERROR "The MMX4 PC build supports Linux, macOS and Windows")
+if(NOT NINTENDO_3DS AND NOT CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin|Windows")
+    message(FATAL_ERROR "The MMX4 build supports Linux, macOS, Windows and Nintendo 3DS")
 endif()
 
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/psyz/psyz/CMakeLists.txt")
@@ -14,7 +14,12 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-option(MMX4_PC_ASAN "Trap accesses to placeholder game data" ON)
+if(NINTENDO_3DS)
+    set(MMX4_PC_ASAN OFF CACHE BOOL "Trap accesses to placeholder game data" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+else()
+    option(MMX4_PC_ASAN "Trap accesses to placeholder game data" ON)
+endif()
 option(MMX4_PC_COVERAGE "Collect LLVM source coverage during movie checks" OFF)
 if(MMX4_PC_COVERAGE AND NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
     message(FATAL_ERROR "MMX4_PC_COVERAGE requires Clang and matching LLVM coverage tools")
@@ -26,7 +31,11 @@ if(NOT MMX4_PC_VERSION MATCHES "^(us|jp|eu)$")
 endif()
 string(TOUPPER "${MMX4_PC_VERSION}" MMX4_PC_VERSION_UPPER)
 
-add_subdirectory(tools/psyz/psyz tools/psyz-build)
+if(NINTENDO_3DS)
+    include(cmake/psyz_3ds.cmake)
+else()
+    add_subdirectory(tools/psyz/psyz tools/psyz-build)
+endif()
 
 file(GLOB MMX4_PC_GAME_SOURCES CONFIGURE_DEPENDS
     src/main/*.c
@@ -60,7 +69,9 @@ add_library(mmx4_game OBJECT
     src/pc/threads.c
     ${MMX4_PC_GAME_SOURCES}
 )
-if(WIN32)
+if(NINTENDO_3DS)
+    target_sources(mmx4_game PRIVATE src/3ds/fibers_3ds.S src/pc/playerdump_win32.c)
+elseif(WIN32)
     target_sources(mmx4_game PRIVATE src/pc/fibers_win32.c src/pc/playerdump_win32.c)
 else()
     target_sources(mmx4_game PRIVATE src/pc/playerdump.c)
@@ -73,6 +84,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         -fno-strict-aliasing
         -Werror=implicit-function-declaration)
 endif()
+if(NINTENDO_3DS)
+    target_compile_options(mmx4_game PUBLIC
+        -Wno-error=int-conversion
+        -Wno-error=incompatible-pointer-types)
+endif()
 if(MSVC)
     target_compile_definitions(mmx4_game PUBLIC _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 endif()
@@ -83,7 +99,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
 endif()
 target_include_directories(mmx4_game PUBLIC include tools/psyz/psyz/include)
 target_link_libraries(mmx4_game PUBLIC psyz)
-if(NOT WIN32)
+if(NOT WIN32 AND NOT NINTENDO_3DS)
     target_link_libraries(mmx4_game PUBLIC z)
 endif()
 if(MMX4_PC_COVERAGE)
@@ -105,10 +121,24 @@ if(MMX4_PC_ASAN AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(mmx4_game PUBLIC -fsanitize=address)
 endif()
 
-add_executable(mmx4_pc src/pc/main.c)
-target_link_libraries(mmx4_pc PRIVATE mmx4_game)
+if(NINTENDO_3DS)
+    add_executable(mmx4_3ds src/3ds/main_3ds.c)
+    target_link_libraries(mmx4_3ds PRIVATE mmx4_game psyz)
+    ctr_generate_smdh(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mmx4_3ds.smdh"
+        NAME "Mega Man X4"
+        DESCRIPTION "Mega Man X4 (3DS Port - ${MMX4_PC_VERSION_UPPER})"
+        AUTHOR "sozud / mmx4-3ds"
+    )
+    ctr_create_3dsx(mmx4_3ds
+        SMDH "${CMAKE_CURRENT_BINARY_DIR}/mmx4_3ds.smdh"
+    )
+else()
+    add_executable(mmx4_pc src/pc/main.c)
+    target_link_libraries(mmx4_pc PRIVATE mmx4_game)
 
-psyz_title(mmx4_pc "Mega Man X4")
+    psyz_title(mmx4_pc "Mega Man X4")
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

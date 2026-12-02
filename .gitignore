@@ -6,6 +6,8 @@ build.ninja
 build-linux/
 build-linux-jp/
 build-linux-replay/
+build-3ds/
+build-3ds-*/
 compile_commands.json
 .ninja_deps
 .ninja_log

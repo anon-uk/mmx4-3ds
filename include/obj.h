@@ -84,7 +84,7 @@ struct CollisionObj {
     s16 unk6E;
 };
 
-#ifdef MMX4_PC
+#if defined(MMX4_PC) && (!defined(__SIZEOF_POINTER__) || __SIZEOF_POINTER__ == 8)
 MMX4_STATIC_ASSERT(pc_object_header_size, sizeof(struct ObjectHeader) == 0x18);
 MMX4_STATIC_ASSERT(pc_base_object_size, sizeof(struct BaseObj) == 0x20);
 #else
@@ -3231,7 +3231,7 @@ struct EffectObj {
     union EffectExt ext;
 }; // size 0x30
 
-#ifdef MMX4_PC
+#if defined(MMX4_PC) && (!defined(__SIZEOF_POINTER__) || __SIZEOF_POINTER__ == 8)
 MMX4_STATIC_ASSERT(pc_effect_object_size, sizeof(struct EffectObj) == 0x40);
 #else
 MMX4_STATIC_ASSERT(psx_effect_object_size, sizeof(struct EffectObj) == 0x30);

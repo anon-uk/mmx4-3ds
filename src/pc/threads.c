@@ -14,6 +14,9 @@ void* mmx4_pc_fiber_scheduler(void);
 void* mmx4_pc_fiber_create(size_t stack_size, void (*entry)(void*), void* parameter);
 void mmx4_pc_fiber_delete(void* fiber);
 void mmx4_pc_fiber_switch(void* fiber);
+#elif defined(__3DS__)
+void mmx4_3ds_fiber_switch(void** from_sp, void* to_sp);
+void mmx4_3ds_fiber_trampoline(void);
 #else
 #include <ucontext.h>
 #endif
@@ -23,11 +26,17 @@ void mmx4_pc_fiber_switch(void* fiber);
 #endif
 
 #define PC_THREAD_COUNT 4
+#ifdef __3DS__
+#define PC_THREAD_STACK_SIZE (64 * 1024)
+#else
 #define PC_THREAD_STACK_SIZE (256 * 1024)
+#endif
 
 struct PcThread {
 #ifdef _WIN32
     void* fiber;
+#elif defined(__3DS__)
+    void* sp;
 #else
     ucontext_t context;
 #endif
@@ -44,6 +53,8 @@ static struct GameThread game_threads[PC_THREAD_COUNT];
 static struct PcThread pc_threads[PC_THREAD_COUNT];
 #ifdef _WIN32
 static void* scheduler_fiber;
+#elif defined(__3DS__)
+static void* scheduler_sp;
 #else
 static ucontext_t scheduler_context;
 #endif
@@ -64,7 +75,7 @@ static int thread_debug_enabled(void)
 
 struct GameThread* D_801F8300;
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__3DS__)
 static void thread_trampoline(int slot)
 {
 #ifdef MMX4_PC_ASAN
@@ -116,6 +127,55 @@ static void switch_to_scheduler(struct PcThread* thread)
 {
     (void)thread;
     mmx4_pc_fiber_switch(scheduler_fiber);
+}
+#elif defined(__3DS__)
+void mmx4_3ds_fiber_entry(int slot)
+{
+    pc_threads[slot].entry();
+    game_threads[slot].state = 0;
+    pc_threads[slot].initialized = 0;
+    current_thread = -1;
+    mmx4_3ds_fiber_switch(&pc_threads[slot].sp, scheduler_sp);
+    abort();
+}
+
+static void switch_to_thread(struct PcThread* thread)
+{
+    mmx4_3ds_fiber_switch(&scheduler_sp, thread->sp);
+}
+
+static void switch_to_scheduler(struct PcThread* thread)
+{
+    mmx4_3ds_fiber_switch(&thread->sp, scheduler_sp);
+}
+
+static void prepare_thread(int slot)
+{
+    struct PcThread* thread = &pc_threads[slot];
+    uintptr_t top;
+    uint32_t* frame;
+
+    if (thread->stack == NULL) {
+        thread->stack = malloc(PC_THREAD_STACK_SIZE);
+        if (thread->stack == NULL)
+            abort();
+    }
+    // 8-byte aligned stack top per ARM EABI, reserving 104 bytes (26 words):
+    //   words [0..15] : d8-d15 (zeroed)
+    //   word  [16]    : r3 (padding)
+    //   word  [17]    : r4 = slot
+    //   words [18..24]: r5-r11 (zeroed)
+    //   word  [25]    : pc = mmx4_3ds_fiber_trampoline
+    top = ((uintptr_t)(thread->stack + PC_THREAD_STACK_SIZE)) & ~(uintptr_t)7;
+    top -= 26 * sizeof(uint32_t);
+    frame = (uint32_t*)top;
+    for (int i = 0; i < 26; i++)
+        frame[i] = 0;
+    frame[17] = (uint32_t)slot;
+    frame[25] = (uint32_t)(uintptr_t)mmx4_3ds_fiber_trampoline;
+    thread->sp = (void*)frame;
+    thread->initialized = 1;
+    thread->restart = 0;
 }
 #else
 static void switch_to_thread(struct PcThread* thread)

@@ -1,0 +1,240 @@
+#include "ctr_hal.h"
+#include "platform_3ds.h"
+
+#include <3ds.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define AUDIO_SAMPLE_RATE 44100.0f
+#define AUDIO_CHANNELS 2
+#define AUDIO_BUF_FRAMES 1024
+#define AUDIO_NUM_BUFS 3
+#define AUDIO_BUF_BYTES (AUDIO_BUF_FRAMES * AUDIO_CHANNELS * sizeof(int16_t))
+
+static bool g_gfx_initialized = false;
+static PrintConsole g_bottom_console;
+
+// NDSP audio state
+static bool g_audio_initialized = false;
+static volatile bool g_audio_stop = false;
+static CtrAudioFillFn g_audio_fill_cb = NULL;
+static RecursiveLock g_audio_lock;
+static Thread g_audio_thread = NULL;
+static int16_t* g_audio_pcm = NULL;
+static ndspWaveBuf g_wave_bufs[AUDIO_NUM_BUFS];
+static LightEvent g_audio_event;
+
+static void ndsp_callback(void* userdata) {
+    (void)userdata;
+    LightEvent_Signal(&g_audio_event);
+}
+
+static void audio_thread_main(void* arg) {
+    (void)arg;
+    while (!g_audio_stop) {
+        bool queued_any = false;
+        for (int i = 0; i < AUDIO_NUM_BUFS; i++) {
+            if (g_wave_bufs[i].status == NDSP_WBUF_DONE ||
+                g_wave_bufs[i].status == NDSP_WBUF_FREE) {
+                int16_t* dst = g_audio_pcm + i * (AUDIO_BUF_FRAMES * AUDIO_CHANNELS);
+                if (g_audio_fill_cb) {
+                    g_audio_fill_cb(dst, AUDIO_BUF_FRAMES);
+                } else {
+                    memset(dst, 0, AUDIO_BUF_BYTES);
+                }
+                DSP_FlushDataCache(dst, AUDIO_BUF_BYTES);
+                g_wave_bufs[i].data_vaddr = dst;
+                g_wave_bufs[i].nsamples = AUDIO_BUF_FRAMES;
+                g_wave_bufs[i].looping = false;
+                g_wave_bufs[i].status = NDSP_WBUF_FREE;
+                ndspChnWaveBufAdd(0, &g_wave_bufs[i]);
+                queued_any = true;
+            }
+        }
+        if (!queued_any && !g_audio_stop) {
+            LightEvent_WaitTimeout(&g_audio_event, 20000000LL);
+        }
+    }
+}
+
+void ctr_hal_init(void) {
+    if (g_gfx_initialized) {
+        return;
+    }
+    // Enable New 3DS 804MHz clock + L2 cache (safe no-op on Old 3DS).
+    osSetSpeedupEnable(true);
+
+    gfxInitDefault();
+    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    gfxSet3D(false);
+
+    consoleInit(GFX_BOTTOM, &g_bottom_console);
+    consoleSelect(&g_bottom_console);
+
+    // Clear both top framebuffers to black.
+    for (int i = 0; i < 2; i++) {
+        uint16_t* fb = (uint16_t*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+        if (fb) {
+            memset(fb, 0, 400 * 240 * sizeof(uint16_t));
+        }
+        gfxFlushBuffers();
+        gfxSwapBuffers();
+    }
+    g_gfx_initialized = true;
+}
+
+void ctr_hal_exit(void) {
+    ctr_hal_audio_destroy();
+    if (g_gfx_initialized) {
+        gfxExit();
+        g_gfx_initialized = false;
+    }
+}
+
+bool ctr_hal_apt_main_loop(void) {
+    return aptMainLoop();
+}
+
+uint64_t ctr_hal_get_time_ms(void) {
+    return osGetTime();
+}
+
+uint16_t* ctr_hal_get_top_fb(void) {
+    return (uint16_t*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+}
+
+void ctr_hal_present_frame(void) {
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+}
+
+void ctr_hal_wait_vblank(void) {
+    gspWaitForVBlank();
+}
+
+void ctr_hal_hid_scan(uint32_t* held, uint32_t* down, int16_t* cpad_x, int16_t* cpad_y) {
+    hidScanInput();
+    if (held) {
+        *held = hidKeysHeld();
+    }
+    if (down) {
+        *down = hidKeysDown();
+    }
+    if (cpad_x || cpad_y) {
+        circlePosition pos;
+        hidCircleRead(&pos);
+        if (cpad_x) {
+            *cpad_x = pos.dx;
+        }
+        if (cpad_y) {
+            *cpad_y = pos.dy;
+        }
+    }
+}
+
+int ctr_hal_audio_init(CtrAudioFillFn fill_cb) {
+    if (g_audio_initialized) {
+        return 0;
+    }
+    RecursiveLock_Init(&g_audio_lock);
+    LightEvent_Init(&g_audio_event, RESET_ONESHOT);
+
+    if (R_FAILED(ndspInit())) {
+        // DSP firmware (sdmc:/3ds/dspfirm.cdc) is missing; run silently.
+        mmx4_3ds_audio_active = false;
+        return -1;
+    }
+
+    g_audio_pcm = (int16_t*)linearAlloc(AUDIO_NUM_BUFS * AUDIO_BUF_BYTES);
+    if (!g_audio_pcm) {
+        ndspExit();
+        mmx4_3ds_audio_active = false;
+        return -1;
+    }
+    memset(g_audio_pcm, 0, AUDIO_NUM_BUFS * AUDIO_BUF_BYTES);
+    memset(g_wave_bufs, 0, sizeof(g_wave_bufs));
+    for (int i = 0; i < AUDIO_NUM_BUFS; i++) {
+        g_wave_bufs[i].status = NDSP_WBUF_FREE;
+    }
+
+    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspChnReset(0);
+    ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+    ndspChnSetRate(0, AUDIO_SAMPLE_RATE);
+    ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
+    float mix[12] = {1.0f, 1.0f};
+    ndspChnSetMix(0, mix);
+    ndspSetCallback(ndsp_callback, NULL);
+
+    g_audio_fill_cb = fill_cb;
+    g_audio_stop = false;
+
+    // Prefer running the SPU mixer on Core 1 (sys core if available) or Core 0.
+    int32_t prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    int32_t audio_prio = prio > 0x18 ? prio - 1 : 0x18;
+
+    // Enable Core 1 thread creation if the app has access (30% CPU cap).
+    APT_SetAppCpuTimeLimit(30);
+    g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, 1, false);
+    if (!g_audio_thread) {
+        g_audio_thread = threadCreate(audio_thread_main, NULL, 32 * 1024, audio_prio, -2, false);
+    }
+    if (!g_audio_thread) {
+        linearFree(g_audio_pcm);
+        g_audio_pcm = NULL;
+        ndspExit();
+        mmx4_3ds_audio_active = false;
+        return -1;
+    }
+
+    g_audio_initialized = true;
+    mmx4_3ds_audio_active = true;
+    return 0;
+}
+
+void ctr_hal_audio_destroy(void) {
+    if (!g_audio_initialized) {
+        return;
+    }
+    g_audio_stop = true;
+    LightEvent_Signal(&g_audio_event);
+    if (g_audio_thread) {
+        threadJoin(g_audio_thread, UINT64_MAX);
+        threadFree(g_audio_thread);
+        g_audio_thread = NULL;
+    }
+    ndspChnReset(0);
+    ndspExit();
+    if (g_audio_pcm) {
+        linearFree(g_audio_pcm);
+        g_audio_pcm = NULL;
+    }
+    g_audio_initialized = false;
+    mmx4_3ds_audio_active = false;
+}
+
+void ctr_hal_audio_lock(void) {
+    if (g_audio_initialized) {
+        RecursiveLock_Lock(&g_audio_lock);
+    }
+}
+
+void ctr_hal_audio_unlock(void) {
+    if (g_audio_initialized) {
+        RecursiveLock_Unlock(&g_audio_lock);
+    }
+}
+
+void ctr_hal_console_clear(void) {
+    consoleClear();
+}
+
+void ctr_hal_console_printf(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vprintf(fmt, args);
+    va_end(args);
+}
