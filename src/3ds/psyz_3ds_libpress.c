@@ -223,6 +223,9 @@ static int16_t sign_extend10(int v) {
     return (int16_t)((v ^ 0x200) - 0x200);
 }
 
+size_t mmx4_3ds_last_str_bytes = 0;
+int mmx4_3ds_last_str_blocks = 0;
+
 // Decodes PS1 MDEC v2/v3 VLC bitstream into RLE halfword stream for DecDCTin.
 // Output format:
 //   out[0] = (total_rle_words << 16) | q_scale
@@ -247,9 +250,13 @@ int DecDCTvlc(u_long* bs, u_long* buf) {
         return 0;
     }
 
-    // Reserve a safe upper bound for input halfwords
+    size_t in_halfwords = (mmx4_3ds_last_str_bytes > 8) ? ((mmx4_3ds_last_str_bytes - 8) >> 1) : 32768;
+    int max_blocks = (mmx4_3ds_last_str_blocks > 0 && mmx4_3ds_last_str_blocks <= 2400)
+                         ? mmx4_3ds_last_str_blocks
+                         : 1800;
+
     BitReader br;
-    br_init(&br, src + 4, 32768);
+    br_init(&br, src + 4, in_halfwords);
 
     uint16_t* out = (uint16_t*)(buf + 1);
     // Capcom logo uses 0xB000 bytes (22528 halfwords) per VLC buffer; general FMVs use 0xE000.
@@ -257,13 +264,9 @@ int DecDCTvlc(u_long* bs, u_long* buf) {
     int prev_dc[3] = {0, 0, 0}; // Cr, Cb, Y for v3 differential DC
 
     int block_idx = 0;
-    while (br.ptr < br.end && out + 66 < out_limit && block_idx < 2400) {
+    while (block_idx < max_blocks && out + 66 < out_limit) {
         br_refill(&br);
         if (br.bits_left < 10) {
-            break;
-        }
-        // Check for end-of-stream sentinel (0xFFFF padding)
-        if (br_peek(&br, 16) == 0xFFFF) {
             break;
         }
 
@@ -363,9 +366,9 @@ static inline int clamp8(int v) {
 
 static void idct_8x8(const int16_t* src, int16_t* dst, int has_ac) {
     if (!has_ac) {
-        // DC-only fast path: all 64 outputs equal (src[0] * 23170 >> 14) * 23170 >> 14 ~= src[0] >> 3
-        int32_t val = (((int32_t)src[0] * 23170) >> 14);
-        val = (val * 23170 + (1 << 13)) >> 14;
+        // DC-only fast path: mdec_scale[0] = 23170 = sqrt(1/8) * 65536, so
+        // 2D DC output = src[0] * (1/8) = (src[0] + 4) >> 3.
+        int32_t val = (src[0] + 4) >> 3;
         if (val < -128) val = -128;
         if (val > 127) val = 127;
         int16_t v16 = (int16_t)val;
@@ -376,7 +379,7 @@ static void idct_8x8(const int16_t* src, int16_t* dst, int has_ac) {
     }
 
     int32_t tmp[64];
-    // Horizontal pass (skip zero rows and zero coefficients)
+    // Horizontal pass: mdec_scale is Q16; shift by 13 to keep 3 fractional bits.
     for (int y = 0; y < 8; y++) {
         const int16_t* srow = &src[y * 8];
         int32_t* trow = &tmp[y * 8];
@@ -393,10 +396,10 @@ static void idct_8x8(const int16_t* src, int16_t* dst, int has_ac) {
                     sum += (int32_t)c * mdec_scale[u * 8 + x];
                 }
             }
-            trow[x] = sum >> 14;
+            trow[x] = sum >> 13;
         }
     }
-    // Vertical pass
+    // Vertical pass: shift by 19 (13 + 19 = 32 = Q16 * Q16) with rounding.
     for (int x = 0; x < 8; x++) {
         for (int y = 0; y < 8; y++) {
             int32_t sum = 0;
@@ -406,7 +409,7 @@ static void idct_8x8(const int16_t* src, int16_t* dst, int has_ac) {
                     sum += t * mdec_scale[v * 8 + y];
                 }
             }
-            int32_t val = (sum + (1 << 13)) >> 14;
+            int32_t val = (sum + (1 << 18)) >> 19;
             if (val < -128) val = -128;
             if (val > 127) val = 127;
             dst[y * 8 + x] = (int16_t)val;
@@ -424,7 +427,7 @@ static const uint16_t* decode_block(const uint16_t* p, const uint16_t* end, int1
     uint16_t first = *p++;
     int q = (first >> 10) & 0x3F;
     int16_t dc = sign_extend10(first & 0x3FF);
-    blk[0] = (int16_t)(dc * mdec_iqtab[0]);
+    blk[0] = (int16_t)(dc * (q == 0 ? 2 : mdec_iqtab[0]));
 
     int k = 0;
     int has_ac = 0;
@@ -436,11 +439,17 @@ static const uint16_t* decode_block(const uint16_t* p, const uint16_t* end, int1
         k += ((n >> 10) & 0x3F) + 1;
         if (k < 64) {
             int16_t val = sign_extend10(n & 0x3FF);
-            int32_t deq = ((int32_t)val * mdec_iqtab[k] * q + 4) >> 3;
+            int zz = (q == 0) ? k : mdec_zigzag[k];
+            int32_t deq;
+            if (q == 0) {
+                deq = (int32_t)val * 2;
+            } else {
+                deq = ((int32_t)val * mdec_iqtab[zz] * q + 4) >> 3;
+            }
             if (deq < -1024) deq = -1024;
             if (deq > 1023) deq = 1023;
             if (deq != 0) {
-                blk[mdec_zigzag[k]] = (int16_t)deq;
+                blk[zz] = (int16_t)deq;
                 has_ac = 1;
             }
         }

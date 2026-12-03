@@ -1165,14 +1165,16 @@ u_long StGetNext(u_long** addr, u_long** header) {
         got_chunks++;
 
         if (got_chunks >= expected_chunks) {
-            // Append 0xFFFF sentinel at the end of the assembled frame for DecDCTvlc.
-            size_t end_off = (size_t)expected_chunks * 2016;
-            if (end_off + 4 <= STR_MAX_FRAME_BYTES) {
-                dst[end_off + 0] = 0xFF;
-                dst[end_off + 1] = 0xFF;
-                dst[end_off + 2] = 0xFF;
-                dst[end_off + 3] = 0xFF;
+            extern size_t mmx4_3ds_last_str_bytes;
+            extern int mmx4_3ds_last_str_blocks;
+            size_t total_bytes = (size_t)expected_chunks * 2016;
+            if (total_bytes > STR_MAX_FRAME_BYTES) {
+                total_bytes = STR_MAX_FRAME_BYTES;
             }
+            mmx4_3ds_last_str_bytes = total_bytes;
+            int mb_w = (g_str_header.width + 15) >> 4;
+            int mb_h = (g_str_header.height + 15) >> 4;
+            mmx4_3ds_last_str_blocks = mb_w * mb_h * 6;
             if (g_str_func1) {
                 g_str_func1();
             }
