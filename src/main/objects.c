@@ -723,7 +723,11 @@ s32 func_8002B560(s8 id, s8 subtype)
     struct EffectObj* effect;
     s8 i;
 
+#ifdef __3DS__
+    if ((id & 0x80) == 0) {
+#else
     if (id >= 0) {
+#endif
         for (i = 0; i < 0x20; i++) {
             effect = &effect_objects[i];
             if (effect->active != 0 && effect->id == id && effect->unk2 == subtype) {

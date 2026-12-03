@@ -126,7 +126,11 @@ void func_800BB364(struct EffectObj* arg0)
         quad->x_pos.i.hi = arg0->x_pos.i.hi;
         quad->y_pos.i.hi = arg0->y_pos.i.hi;
     }
+#ifdef __3DS__
+    func_8002B560((s8)0x82, 0);
+#else
     ((void (*)(s32, s32))func_8002B560)(0x82, 0);
+#endif
     if (arg0->ext.effect_26.timer != 0) {
         arg0->ext.effect_26.timer--;
         spawn_explosion(BASE_OBJECT(arg0));
